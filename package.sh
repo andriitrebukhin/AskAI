@@ -14,11 +14,11 @@ mkdir -p "$DIST/stage/AskAI"
 # Addon: only what the game needs.
 cp AskAI.toc *.lua icon.tga README.md "$DIST/stage/AskAI/"
 [[ -f LICENSE ]] && cp LICENSE "$DIST/stage/AskAI/"
-ditto -c -k --keepParent "$DIST/stage/AskAI" "$DIST/AskAI-$VERSION.zip"
+ditto -c -k --norsrc --noextattr --keepParent "$DIST/stage/AskAI" "$DIST/AskAI-$VERSION.zip"
 
 # Companion: a separate build, so the app you run yourself is left alone.
 companion/macos/build.sh "$DIST/stage/Ask AI.app" universal
-ditto -c -k --keepParent "$DIST/stage/Ask AI.app" "$DIST/AskAI-Companion-macOS-$VERSION.zip"
+ditto -c -k --norsrc --noextattr --keepParent "$DIST/stage/Ask AI.app" "$DIST/AskAI-Companion-macOS-$VERSION.zip"
 
 rm -rf "$DIST/stage"
 echo
