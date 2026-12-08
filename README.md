@@ -7,7 +7,7 @@ Shift+Clicked items and quests as context:
 - "how do I do [quest]?"
 - "which talent should I take next?"
 
-Website: https://andriitrebukhin.github.io/AskAI/
+Website: https://andrii.is-a.dev/AskAI/
 
 Every question automatically carries your level, race, class, talents, gear,
 stats, zone and quest log. Linked items include their full tooltip, plus the
