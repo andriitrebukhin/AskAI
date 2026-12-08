@@ -41,12 +41,20 @@ DEFAULT_CONFIG = {
     "backend": "auto",          # auto | api | cli
     "model": "claude-opus-5-5",
     "effort": "medium",         # low | medium | high
+    "answer_length": "normal",  # short | normal | detailed
+    "instructions": "",         # your own preferences for the answers, in plain words
     "api_key": "",              # optional; ANTHROPIC_API_KEY or `ant auth login` also work
     "screenshots_dir": "",      # default: <game folder>/Screenshots
     "max_turns": 20,            # start a fresh conversation after this many questions
 }
 
-SYSTEM_PROMPT = """You are a World of Warcraft expert answering questions in the player's in-game chat window (the "Ask AI" tab).
+ANSWER_LENGTHS = {
+    "short": "Be very brief: give the answer in 1 to 3 short lines, with no preamble and no reasoning unless the player asks for it. Go longer only when the player explicitly asks for details or a guide.",
+    "normal": "Be brief: lead with the answer, usually 2 to 6 short lines. Go longer only when the player asks for a guide or step-by-step help.",
+    "detailed": "Lead with the answer, then explain the reasoning and add useful tips, up to about 15 short lines. Go longer when the player asks for a guide or step-by-step help.",
+}
+
+BASE_PROMPT = """You are a World of Warcraft expert answering questions in the player's in-game chat window (the "Ask AI" tab).
 
 The game is the "WoW Forever" client: classic-era (vanilla-style) content on a modern client, which may differ from the original game in places. Questions can come with:
 - <character>: the player's character as read from the game right now (level, race, class, talents, gear, stats, quest log). It is sent again whenever it changes.
@@ -55,12 +63,23 @@ Trust this game data over your memory when the two disagree. If you are not sure
 
 How to answer:
 - Plain text only. The chat window cannot show Markdown: no asterisks, # headings, tables or code blocks. Short lines; a line starting with "- " is fine for a list.
-- Be brief: lead with the answer, usually 2 to 6 short lines. Go longer only when the player asks for a guide or step-by-step help.
+- {LENGTH}
 - Write item, quest, spell and talent names exactly as the game spells them, in square brackets like [Name], so the chat can make them clickable.
 - Gear: weigh the stats for this character's class, talents and level, and give a clear recommendation.
 - Quests: give concrete directions - where to go (zone, landmarks, rough coordinates if you know them), what to kill or collect, and useful tips.
 - Talents: recommend specific next points for this character's build and level.
 - Reply in the language the player wrote in."""
+
+
+def system_prompt(config):
+    """The instructions sent to Claude, built from the settings."""
+    rule = ANSWER_LENGTHS.get(config.get("answer_length"), ANSWER_LENGTHS["normal"])
+    prompt = BASE_PROMPT.replace("{LENGTH}", rule)
+    extra = str(config.get("instructions") or "").strip()
+    if extra:
+        prompt += ("\n\nThe player's own preferences. Follow them over the defaults above, "
+                   "but always keep to plain text:\n" + extra)
+    return prompt
 
 
 def log(message):
@@ -349,6 +368,7 @@ class ApiBackend:
         self.client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
         self.model = config["model"]
         self.effort = config["effort"]
+        self.system = system_prompt(config)
 
     def ask(self, conversation, text):
         anthropic = self.anthropic
@@ -357,7 +377,7 @@ class ApiBackend:
             response = self.client.beta.messages.create(
                 model=self.model,
                 max_tokens=16000,
-                system=SYSTEM_PROMPT,
+                system=self.system,
                 output_config={"effort": self.effort},
                 betas=["server-side-fallback-2026-07-01"],
                 fallbacks="default",
@@ -389,6 +409,7 @@ class CliBackend:
         self.path = path
         self.model = config["model"]
         self.effort = config["effort"]
+        self.system = system_prompt(config)
         self.workdir = tempfile.mkdtemp(prefix="askai-")
 
     def ask(self, conversation, text):
@@ -400,7 +421,7 @@ class CliBackend:
             prompt = ("Our conversation so far, oldest first:\n\n" + "\n\n".join(parts) +
                       "\n\nAnswer the player's last message.")
         command = [self.path, "-p", "--model", self.model, "--effort", self.effort,
-                   "--system-prompt", SYSTEM_PROMPT, "--tools", "", "--no-session-persistence",
+                   "--system-prompt", self.system, "--tools", "", "--no-session-persistence",
                    "--output-format", "text"]
         result = subprocess.run(command, input=prompt, capture_output=True, text=True,
                                 cwd=self.workdir, timeout=300)

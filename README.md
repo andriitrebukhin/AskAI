@@ -98,6 +98,12 @@ Menu-bar icon > Settings...: how to connect to Claude, the model (default
 `claude-opus-5-5`), effort (`Low` is faster, `High` thinks more) and the
 Screenshots folder if yours is somewhere else.
 
+To change how Claude answers, set **Answer length** (Short: 1 to 3 lines,
+Normal: 2 to 6, Detailed: with reasoning and tips) and write anything else under
+**Your instructions**, in plain words: "No greetings", "Always answer in
+English", "Give coordinates for every quest step". Changes apply to the next
+question.
+
 If the grid is not read reliably, raise the cell size in game with
 `/run AskAIDB.cell = 5` and `/reload`.
 

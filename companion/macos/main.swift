@@ -20,7 +20,28 @@ let kindQuestion = 1, kindReady = 2, kindPing = 3
 let wowBundleID = "com.blizzard.worldofwarcraft"
 let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "tga", "bmp"]
 
-let systemPrompt = """
+/// How long answers should be; the keys are stored in the settings.
+let answerLengths: [(key: String, title: String, rule: String)] = [
+    ("short", "Short",
+     "Be very brief: give the answer in 1 to 3 short lines, with no preamble and no reasoning unless the player asks for it. Go longer only when the player explicitly asks for details or a guide."),
+    ("normal", "Normal",
+     "Be brief: lead with the answer, usually 2 to 6 short lines. Go longer only when the player asks for a guide or step-by-step help."),
+    ("detailed", "Detailed",
+     "Lead with the answer, then explain the reasoning and add useful tips, up to about 15 short lines. Go longer when the player asks for a guide or step-by-step help."),
+]
+
+/// The instructions sent to Claude, built from the current settings.
+func systemPrompt() -> String {
+    let lengthRule = (answerLengths.first { $0.key == Settings.answerLength } ?? answerLengths[1]).rule
+    var prompt = basePrompt.replacingOccurrences(of: "{LENGTH}", with: lengthRule)
+    let extra = Settings.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !extra.isEmpty {
+        prompt += "\n\nThe player's own preferences. Follow them over the defaults above, but always keep to plain text:\n" + extra
+    }
+    return prompt
+}
+
+let basePrompt = """
 You are a World of Warcraft expert answering questions in the player's in-game chat window (the "Ask AI" tab).
 
 The game is the "WoW Forever" client: classic-era (vanilla-style) content on a modern client, which may differ from the original game in places. Questions can come with:
@@ -30,7 +51,7 @@ Trust this game data over your memory when the two disagree. If you are not sure
 
 How to answer:
 - Plain text only. The chat window cannot show Markdown: no asterisks, # headings, tables or code blocks. Short lines; a line starting with "- " is fine for a list.
-- Be brief: lead with the answer, usually 2 to 6 short lines. Go longer only when the player asks for a guide or step-by-step help.
+- {LENGTH}
 - Write item, quest, spell and talent names exactly as the game spells them, in square brackets like [Name], so the chat can make them clickable.
 - Gear: weigh the stats for this character's class, talents and level, and give a clear recommendation.
 - Quests: give concrete directions - where to go (zone, landmarks, rough coordinates if you know them), what to kill or collect, and useful tips.
@@ -70,6 +91,16 @@ enum Settings {
     static var effort: String {
         get { defaults.string(forKey: "effort") ?? "medium" }
         set { defaults.set(newValue, forKey: "effort") }
+    }
+    /// "short", "normal" or "detailed".
+    static var answerLength: String {
+        get { defaults.string(forKey: "answerLength") ?? "normal" }
+        set { defaults.set(newValue, forKey: "answerLength") }
+    }
+    /// Free-text preferences added to the instructions for Claude.
+    static var instructions: String {
+        get { defaults.string(forKey: "instructions") ?? "" }
+        set { defaults.set(newValue, forKey: "instructions") }
     }
     /// "auto", "api" or "cli".
     static var backend: String {
@@ -300,7 +331,7 @@ func askAPI(key: String, conversation: Conversation, text: String) -> Result<Str
     let body: [String: Any] = [
         "model": Settings.model,
         "max_tokens": 16000,
-        "system": systemPrompt,
+        "system": systemPrompt(),
         "output_config": ["effort": Settings.effort],
         "fallbacks": "default",
         "messages": conversation.apiMessages,
@@ -358,7 +389,7 @@ func askCLI(path: String, conversation: Conversation, text: String) -> Result<St
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = ["-p", "--model", Settings.model, "--effort", Settings.effort,
-                         "--system-prompt", systemPrompt, "--tools", "", "--no-session-persistence",
+                         "--system-prompt", systemPrompt(), "--tools", "", "--no-session-persistence",
                          "--output-format", "text"]
     process.currentDirectoryURL = workDir
     var environment = ProcessInfo.processInfo.environment
@@ -596,6 +627,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let modelField = NSTextField()
     private let effortPopup = NSPopUpButton()
     private let folderField = NSTextField()
+    private let lengthPopup = NSPopUpButton()
+    private let instructionsField = NSTextField()
     private let backends = [("auto", "Automatic"), ("api", "Anthropic API key"), ("cli", "Claude Code login")]
     private let efforts = ["low", "medium", "high"]
 
@@ -616,9 +649,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private func build() {
         backendPopup.addItems(withTitles: backends.map { $0.1 })
         effortPopup.addItems(withTitles: efforts.map { $0.capitalized })
-        for field in [keyField, modelField, folderField] {
+        lengthPopup.addItems(withTitles: answerLengths.map { $0.title })
+        for field in [keyField, modelField, folderField, instructionsField] {
             field.widthAnchor.constraint(equalToConstant: 320).isActive = true
         }
+        // A few wrapping lines for the player's own instructions.
+        instructionsField.usesSingleLineMode = false
+        instructionsField.cell?.wraps = true
+        instructionsField.cell?.isScrollable = false
+        instructionsField.placeholderString = "Optional, e.g. \"No greetings. Always answer in English.\""
+        instructionsField.heightAnchor.constraint(equalToConstant: 64).isActive = true
 
         let removeKey = NSButton(title: "Remove Key", target: self, action: #selector(removeKey))
         let keyRow = NSStackView(views: [keyField, removeKey])
@@ -639,6 +679,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             [NSGridCell.emptyContentView, note],
             [label("Model:"), modelField],
             [label("Effort:"), effortPopup],
+            [label("Answer length:"), lengthPopup],
+            [label("Your instructions:"), instructionsField],
             [label("Screenshots folder:"), folderRow],
             [NSGridCell.emptyContentView, save],
         ])
@@ -669,6 +711,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private func load() {
         backendPopup.selectItem(at: backends.firstIndex { $0.0 == Settings.backend } ?? 0)
         effortPopup.selectItem(at: efforts.firstIndex(of: Settings.effort) ?? 1)
+        lengthPopup.selectItem(at: answerLengths.firstIndex { $0.key == Settings.answerLength } ?? 1)
+        instructionsField.stringValue = Settings.instructions
         modelField.stringValue = Settings.model
         folderField.stringValue = Settings.screenshotsDir
         keyField.stringValue = ""
@@ -678,6 +722,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     @objc private func save() {
         Settings.backend = backends[max(0, backendPopup.indexOfSelectedItem)].0
         Settings.effort = efforts[max(0, effortPopup.indexOfSelectedItem)]
+        Settings.answerLength = answerLengths[max(0, lengthPopup.indexOfSelectedItem)].key
+        Settings.instructions = instructionsField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         Settings.model = modelField.stringValue.trimmingCharacters(in: .whitespaces)
         Settings.screenshotsDir = folderField.stringValue.trimmingCharacters(in: .whitespaces)
         let key = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
