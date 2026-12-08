@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ask AI for WoW Forever</title>
+<meta name="description" content="An in-game chat tab for asking Claude about your character, items and quests in WoW Forever.">
+<meta property="og:title" content="Ask AI for WoW Forever">
+<meta property="og:description" content="An in-game chat tab for asking Claude about your character, items and quests.">
+<meta property="og:image" content="https://andriitrebukhin.github.io/AskAI/icon.png">
+<meta name="color-scheme" content="dark">
+<link rel="icon" type="image/png" href="icon.png">
+<style>
+  :root {
+    --bg: #0d0a24;
+    --bg-2: #15103a;
+    --panel: #1b1548;
+    --line: rgba(255, 255, 255, 0.10);
+    --text: #f1eefc;
+    --muted: #b3acd6;
+    --violet: #8f73ff;
+    --blue: #5b93f5;
+    --gold: #ffd05c;
+    --gold-deep: #f7a531;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 17px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--gold); }
+  a:focus-visible, .button:focus-visible { outline: 3px solid var(--gold); outline-offset: 3px; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+
+  /* Top bar */
+  header.bar { display: flex; align-items: center; justify-content: space-between; padding: 20px 0; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; color: var(--text); text-decoration: none; }
+  .brand img { width: 36px; height: 36px; }
+  nav a { color: var(--muted); text-decoration: none; margin-left: 22px; font-size: 15px; }
+  nav a:hover { color: var(--text); }
+
+  /* Hero */
+  .hero {
+    background:
+      radial-gradient(900px 480px at 85% -10%, rgba(91, 147, 245, 0.30), transparent 60%),
+      radial-gradient(700px 420px at 0% 10%, rgba(143, 115, 255, 0.28), transparent 60%);
+    border-bottom: 1px solid var(--line);
+  }
+  .hero-grid { display: grid; grid-template-columns: 1fr 1.05fr; gap: 48px; align-items: center; padding: 40px 0 72px; }
+  h1 { font-size: clamp(36px, 5.4vw, 58px); line-height: 1.08; letter-spacing: -0.02em; margin: 0 0 18px; }
+  h1 span { color: var(--gold); }
+  .lede { font-size: 20px; color: var(--muted); margin: 0 0 28px; max-width: 30em; }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .button {
+    display: inline-block; padding: 13px 22px; border-radius: 12px; font-weight: 700; text-decoration: none;
+    background: linear-gradient(180deg, var(--gold), var(--gold-deep)); color: #2a1a00;
+  }
+  .button:hover { filter: brightness(1.07); }
+  .button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  .button.ghost:hover { background: rgba(255, 255, 255, 0.06); }
+  .fine { font-size: 14px; color: var(--muted); margin-top: 14px; }
+
+  /* Chat illustration */
+  figure { margin: 0; }
+  .chat {
+    background: rgba(6, 5, 14, 0.82); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 10px;
+    box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55); overflow: hidden;
+    font: 15px/1.5 "Trebuchet MS", "Lucida Grande", Verdana, sans-serif;
+  }
+  .tabs { display: flex; gap: 4px; padding: 8px 8px 0; background: rgba(255, 255, 255, 0.04); }
+  .tab { padding: 5px 12px; border-radius: 6px 6px 0 0; color: #9a94b8; font-size: 13px; }
+  .tab.on { background: rgba(6, 5, 14, 0.9); color: var(--gold); }
+  .lines { padding: 14px 14px 6px; min-height: 220px; }
+  .lines p { margin: 0 0 6px; text-shadow: 0 1px 0 #000; }
+  .you { color: #8ad0ff; }
+  .ai { color: #f2ecd8; }
+  .ai b { color: var(--gold); font-weight: 400; }
+  .link { color: #ffe14d; }
+  .item { color: #1eff00; }
+  .entry { margin: 8px; padding: 7px 10px; border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 6px; color: #fff; background: rgba(0, 0, 0, 0.5); }
+  .caret { display: inline-block; width: 1px; height: 1em; background: #fff; vertical-align: -2px; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .caret { animation: none; } html { scroll-behavior: auto; } }
+  figcaption { font-size: 13px; color: var(--muted); margin-top: 10px; text-align: center; }
+
+  /* Sections */
+  section { padding: 72px 0; border-bottom: 1px solid var(--line); }
+  h2 { font-size: clamp(26px, 3.4vw, 34px); letter-spacing: -0.01em; margin: 0 0 10px; }
+  .sub { color: var(--muted); margin: 0 0 36px; max-width: 42em; }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 24px; }
+  .card h3 { margin: 0 0 8px; font-size: 18px; }
+  .card p { margin: 0; color: var(--muted); font-size: 16px; }
+  .num {
+    width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; font-weight: 700;
+    background: linear-gradient(180deg, var(--violet), var(--blue)); color: #fff; margin-bottom: 14px;
+  }
+  .quote { font-size: 18px; color: var(--text); }
+  .quote .link, .quote .item { font-family: "Trebuchet MS", Verdana, sans-serif; }
+  .alt { background: var(--bg-2); }
+
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; }
+  ul.checks, ol.steps { margin: 0; padding: 0; list-style: none; }
+  ul.checks li { padding: 9px 0 9px 30px; position: relative; border-bottom: 1px solid var(--line); }
+  ul.checks li::before { content: "\2726"; position: absolute; left: 4px; color: var(--gold); }
+  ol.steps { counter-reset: step; }
+  ol.steps li { counter-increment: step; padding: 0 0 22px 48px; position: relative; }
+  ol.steps li::before {
+    content: counter(step); position: absolute; left: 0; top: 0; width: 32px; height: 32px; border-radius: 50%;
+    display: grid; place-items: center; font-weight: 700; background: var(--panel); border: 1px solid var(--line); color: var(--gold);
+  }
+  ol.steps b { display: block; }
+  ol.steps span { color: var(--muted); }
+  code { font: 0.92em ui-monospace, SFMono-Regular, Menlo, monospace; background: rgba(255, 255, 255, 0.08); padding: 2px 6px; border-radius: 6px; }
+  .path { word-break: break-all; }
+
+  .notes { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .note { border-left: 3px solid var(--violet); padding: 4px 0 4px 18px; }
+  .note h3 { margin: 0 0 4px; font-size: 17px; }
+  .note p { margin: 0; color: var(--muted); font-size: 16px; }
+
+  footer { padding: 36px 0 56px; color: var(--muted); font-size: 14px; }
+  footer p { margin: 0 0 8px; max-width: 60em; }
+
+  @media (max-width: 860px) {
+    .hero-grid, .two { grid-template-columns: 1fr; }
+    .cards, .notes { grid-template-columns: 1fr; }
+    .hero-grid { padding-bottom: 56px; }
+    section { padding: 56px 0; }
+    nav a.hide { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<div class="hero">
+  <div class="wrap">
+    <header class="bar">
+      <a class="brand" href="#top"><img src="icon.png" alt=""> Ask AI</a>
+      <nav>
+        <a class="hide" href="#how">How it works</a>
+        <a class="hide" href="#install">Install</a>
+        <a href="https://github.com/andriitrebukhin/AskAI">GitHub</a>
+      </nav>
+    </header>
+
+    <main id="top" class="hero-grid">
+      <div>
+        <h1>Ask Claude,<br><span>without leaving the game.</span></h1>
+        <p class="lede">An "Ask AI" chat tab for WoW Forever. Shift+Click an item or a quest, ask your question, and get an answer that already knows your character.</p>
+        <div class="actions">
+          <a class="button" href="https://github.com/andriitrebukhin/AskAI/releases/latest">Download</a>
+          <a class="button ghost" href="#install">How to install</a>
+        </div>
+        <p class="fine">Free and open source. Needs a Mac and a Claude account.</p>
+      </div>
+
+      <figure>
+        <div class="chat" role="img" aria-label="Illustration of the Ask AI chat tab: the player asks how to do a linked quest and gets a short answer with directions.">
+          <div class="tabs"><span class="tab">General</span><span class="tab">Combat Log</span><span class="tab on">Ask AI</span></div>
+          <div class="lines">
+            <p class="you">You: how do I do <span class="link">[The Jasperlode Mine]</span>?</p>
+            <p class="ai"><b>AI:</b> Explore the Jasperlode Mine, in the hills northeast of Goldshire.</p>
+            <p class="ai">- Walk into the mine until the quest updates. Nothing to kill or collect.</p>
+            <p class="ai">- The kobolds inside stand close together, so pull them one at a time.</p>
+            <p class="ai">- Then go back to Marshal Dughan in Goldshire.</p>
+          </div>
+          <div class="entry">/ai is <span class="item">[this item]</span> better than what I wear?<span class="caret"></span></div>
+        </div>
+        <figcaption>Illustration of the chat tab, not a screenshot.</figcaption>
+      </figure>
+    </main>
+  </div>
+</div>
+
+<section>
+  <div class="wrap">
+    <h2>Ask the way you would ask a guildmate</h2>
+    <p class="sub">Link things straight from your bags, a vendor or the quest log. The addon reads their tooltips and sends them along.</p>
+    <div class="cards">
+      <div class="card"><p class="quote">"Is <span class="item">[this item]</span> better for me than what I wear?"</p></div>
+      <div class="card"><p class="quote">"How do I do <span class="link">[this quest]</span>?"</p></div>
+      <div class="card"><p class="quote">"Which talent should I take next?"</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap two">
+    <div>
+      <h2>It already knows your character</h2>
+      <p class="sub">You never have to describe yourself. Every question carries what the game knows about the character you are playing right now.</p>
+    </div>
+    <ul class="checks">
+      <li>Level, race, class and current zone</li>
+      <li>Talents, point by point</li>
+      <li>Everything you have equipped, and your stats</li>
+      <li>Your quest log and objectives</li>
+      <li>The full tooltip of every linked item or quest</li>
+      <li>The item you would replace, added automatically for comparison</li>
+      <li>A separate conversation for each character</li>
+    </ul>
+  </div>
+</section>
+
+<section id="how">
+  <div class="wrap">
+    <h2>How it works</h2>
+    <p class="sub">Addons cannot reach the internet, so a small menu-bar app on your Mac carries the message. No reloads, no copy and paste.</p>
+    <div class="cards">
+      <div class="card"><div class="num">1</div><h3>You ask in game</h3><p>The addon flashes your question as a small black-and-white grid in the corner of the screen and takes a screenshot.</p></div>
+      <div class="card"><div class="num">2</div><h3>The app asks Claude</h3><p>The companion app reads the grid, deletes that screenshot and sends your question to Claude.</p></div>
+      <div class="card"><div class="num">3</div><h3>The answer appears in chat</h3><p>The app pastes the reply into a hidden box in the addon, which prints it in the Ask AI tab, with item and quest names clickable.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="install" class="alt">
+  <div class="wrap two">
+    <div>
+      <h2>Install</h2>
+      <p class="sub">Two downloads from the latest release: the addon and the companion app.</p>
+      <p><a class="button" href="https://github.com/andriitrebukhin/AskAI/releases/latest">Get the latest release</a></p>
+      <p class="fine">You need the WoW Forever client, macOS 13 or later, and either an Anthropic API key or a Claude subscription with Claude Code.</p>
+      <p class="fine"><a href="https://github.com/andriitrebukhin/AskAI#install">Full instructions in the README</a></p>
+    </div>
+    <ol class="steps">
+      <li><b>Add the addon</b><span>Unzip <code>AskAI-&lt;version&gt;.zip</code> and move the <code>AskAI</code> folder into <code class="path">World of Warcraft/_forever_/Interface/AddOns/</code>.</span></li>
+      <li><b>Open the companion app</b><span>Unzip it, move <b style="display:inline">Ask AI</b> to Applications and open it. It lives in the menu bar. macOS asks you to allow it under Privacy &amp; Security the first time.</span></li>
+      <li><b>Allow key presses</b><span>Turn on Ask AI under System Settings &gt; Privacy &amp; Security &gt; Accessibility, so it can deliver answers into the game.</span></li>
+      <li><b>Connect Claude</b><span>In the app's Settings, paste an API key (kept in your Keychain) or use your Claude Code sign-in.</span></li>
+      <li><b>Try it</b><span>In game, type <code>/ai test</code>. "The bridge works" should show up in the Ask AI tab.</span></li>
+    </ol>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>Good to know before you install</h2>
+    <p class="sub">The plain facts, so nothing surprises you.</p>
+    <div class="notes">
+      <div class="note"><h3>It sends key presses to the game</h3><p>To deliver an answer the app presses a hotkey and pastes text into the game window. That is input automation, and game rules on it can be strict. Use it at your own risk.</p></div>
+      <div class="note"><h3>Mac only, for now</h3><p>The addon runs anywhere the game does, but the companion app exists only for macOS. There is no Windows version yet.</p></div>
+      <div class="note"><h3>You bring your own Claude account</h3><p>Questions go from your Mac straight to Claude, on your API key or your subscription. API use is billed to you by Anthropic.</p></div>
+      <div class="note"><h3>The app is not notarized</h3><p>It is built from the public source and signed without an Apple developer account, so macOS makes you click "Open Anyway" on first launch.</p></div>
+      <div class="note"><h3>Answers wait for a quiet moment</h3><p>Nothing is delivered while you are in combat or typing in chat. The answer arrives as soon as you are free.</p></div>
+      <div class="note"><h3>Nothing is logged</h3><p>The app keeps no logs. The addon keeps the last 60 chat lines per character, so the tab is not empty after a reload.</p></div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <p>Ask AI is a fan-made project. It is not affiliated with or endorsed by Blizzard Entertainment or Anthropic. World of Warcraft is a trademark of Blizzard Entertainment, Inc. Claude is a trademark of Anthropic, PBC.</p>
+    <p><a href="https://github.com/andriitrebukhin/AskAI">Source on GitHub</a> · <a href="https://github.com/andriitrebukhin/AskAI/releases">Releases</a> · <a href="https://github.com/andriitrebukhin/AskAI/issues">Report a problem</a></p>
+  </div>
+</footer>
+
+</body>
+</html>
