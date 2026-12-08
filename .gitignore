@@ -7,3 +7,6 @@ companion/config.json
 __pycache__/
 *.iconset/
 .DS_Store
+
+# Release zips (build with ./package.sh)
+dist/

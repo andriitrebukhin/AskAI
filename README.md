@@ -26,23 +26,63 @@ WoW addons cannot use the internet, so a small companion app on your Mac does it
 Your own screenshots are never touched. Answers wait until you are out of combat
 and not typing in chat.
 
-## Setup (once)
+## Requirements
 
-1. **Open the companion:** double-click `companion/Ask AI.app`. It lives in the menu
-   bar (speech-bubble icon) and has no window or Dock icon.
-2. **Allow key presses:** macOS asks on first launch; turn on "Ask AI" under
-   System Settings > Privacy & Security > Accessibility. The menu also has a
+- World of Warcraft, Forever client.
+- A Mac running macOS 13 or later (the companion app is Mac-only for now).
+- A Claude account: an Anthropic API key, or a Claude subscription with Claude Code.
+
+## Install
+
+Download both files from the latest
+[release](https://github.com/andriitrebukhin/AskAI/releases):
+`AskAI-<version>.zip` (the addon) and `AskAI-Companion-macOS-<version>.zip` (the app).
+
+### 1. The addon
+
+1. Quit World of Warcraft.
+2. Unzip `AskAI-<version>.zip`. You get a folder named `AskAI`.
+3. Move that folder into the game's AddOns folder:
+   `/Applications/World of Warcraft/_forever_/Interface/AddOns/`
+   (in Finder: Go > Go to Folder... and paste the path). Create `AddOns` if it
+   does not exist.
+4. Check the result: `AddOns/AskAI/AskAI.toc` must exist. The folder has to be
+   called exactly `AskAI`, with no extra folder around it.
+5. Start the game. On the character screen click **AddOns** and make sure
+   "Ask AI" is ticked.
+
+### 2. The companion app
+
+1. Unzip `AskAI-Companion-macOS-<version>.zip` and move **Ask AI** to your
+   Applications folder.
+2. Open it. The app is not signed by a registered developer yet, so macOS blocks
+   the first launch: go to System Settings > Privacy & Security, scroll down and
+   click **Open Anyway** next to the "Ask AI" message.
+3. It now lives in the menu bar (speech-bubble icon); it has no window or Dock icon.
+4. **Allow key presses:** turn on "Ask AI" under System Settings > Privacy &
+   Security > Accessibility. The app asks on first launch, and its menu has a
    shortcut to that page while the permission is missing.
-3. **Connect Claude** (menu-bar icon > Settings...), one of:
+5. **Connect Claude** (menu-bar icon > Settings...), one of:
    - Paste an Anthropic API key. It is stored in your Keychain and billed per use.
-   - Or use your Claude subscription through Claude Code: open Terminal, run `claude`
-     and sign in with `/login` if it asks. No key needed.
-4. **Start at Login:** tick it in the menu so you never have to open the app again.
+   - Or use your Claude subscription through Claude Code: open Terminal, run
+     `claude` and sign in with `/login` if it asks. No key needed.
+6. If your game is not in `/Applications/World of Warcraft`, set the
+   **Screenshots folder** in Settings to `<game>/_forever_/Screenshots`.
+7. Tick **Start at Login** in the menu so you never have to open the app again.
    It idles until World of Warcraft is running.
-5. **In game:** enable "Ask AI" in the AddOns list, log in, and type `/ai test`.
-   You should get "The bridge works" back in the Ask AI tab.
+
+### 3. Check it works
+
+In game, type `/ai test`. "The bridge works" should appear in the Ask AI tab
+within a few seconds. If nothing comes back, check that the app is running, has
+the Accessibility permission, and points at the right Screenshots folder.
 
 The app keeps no logs and writes nothing to disk except its settings.
+
+### Updating
+
+Replace the `AskAI` folder and the app with the new versions. After replacing
+the app, turn its Accessibility permission off and on again.
 
 ## Using it
 
@@ -63,9 +103,13 @@ If the grid is not read reliably, raise the cell size in game with
 
 ## Development
 
-- `companion/macos/` holds the app's source. `./build.sh` rebuilds `Ask AI.app`
-  (needs the Xcode command line tools). The build is ad-hoc signed, so the
-  Accessibility permission must be granted again after each rebuild.
+- Clone the repository straight into `Interface/AddOns` (the folder must be `AskAI`).
+- `companion/macos/` holds the app's source. `./build.sh` builds
+  `companion/Ask AI.app` for your Mac (needs the Xcode command line tools). The
+  build is ad-hoc signed, so the Accessibility permission must be granted again
+  after each rebuild.
+- `./package.sh` builds the two release zips into `dist/`, using the version in
+  `AskAI.toc`.
 - `swift make_icon.swift` (in `companion/macos/`) redraws the icon: `AppIcon.icns`
   for the Mac app and `icon.tga` for the in-game addon list.
 - `companion/askai_companion.py` is the same bridge as a Terminal script
