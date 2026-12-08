@@ -1,0 +1,8 @@
+{
+  "backend": "auto",
+  "model": "claude-opus-5-5",
+  "effort": "medium",
+  "api_key": "",
+  "screenshots_dir": "",
+  "max_turns": 20
+}

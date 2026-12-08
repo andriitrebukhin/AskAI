@@ -1,0 +1,880 @@
+// Ask AI companion: a menu-bar app that connects the Ask AI World of Warcraft
+// addon to Claude. See ../../README.md for how the bridge works.
+//
+// Game -> app: the addon draws the question as a black/white grid and takes a
+// screenshot; this app reads the grid from the Screenshots folder and deletes it.
+// App -> game: this app presses Ctrl+Option+Shift+F9, waits for the addon's
+// "ready" screenshot, then pastes the answer with Cmd+V and restores the clipboard.
+
+import AppKit
+import ApplicationServices
+import ImageIO
+import Security
+import ServiceManagement
+
+// MARK: - Constants shared with the addon
+
+let gridColumns = 200          // data columns; must match Beacon.lua
+let frameHeaderBytes = 12
+let kindQuestion = 1, kindReady = 2, kindPing = 3
+let wowBundleID = "com.blizzard.worldofwarcraft"
+let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "tga", "bmp"]
+
+let systemPrompt = """
+You are a World of Warcraft expert answering questions in the player's in-game chat window (the "Ask AI" tab).
+
+The game is the "WoW Forever" client: classic-era (vanilla-style) content on a modern client, which may differ from the original game in places. Questions can come with:
+- <character>: the player's character as read from the game right now (level, race, class, talents, gear, stats, quest log). It is sent again whenever it changes.
+- Details of every item or quest the player linked, read from the in-game tooltips and quest log. Items they would replace are listed as "Currently equipped".
+Trust this game data over your memory when the two disagree. If you are not sure something applies to this version, say so in a few words.
+
+How to answer:
+- Plain text only. The chat window cannot show Markdown: no asterisks, # headings, tables or code blocks. Short lines; a line starting with "- " is fine for a list.
+- Be brief: lead with the answer, usually 2 to 6 short lines. Go longer only when the player asks for a guide or step-by-step help.
+- Write item, quest, spell and talent names exactly as the game spells them, in square brackets like [Name], so the chat can make them clickable.
+- Gear: weigh the stats for this character's class, talents and level, and give a clear recommendation.
+- Quests: give concrete directions - where to go (zone, landmarks, rough coordinates if you know them), what to kill or collect, and useful tips.
+- Talents: recommend specific next points for this character's build and level.
+- Reply in the language the player wrote in.
+"""
+
+// MARK: - Settings
+
+enum Settings {
+    private static let defaults = UserDefaults.standard
+
+    static var defaultScreenshotsDir: String {
+        // The app normally lives in <game>/Interface/AddOns/AskAI/companion/.
+        var game = Bundle.main.bundleURL
+        for _ in 0..<5 { game.deleteLastPathComponent() }
+        if FileManager.default.fileExists(atPath: game.appendingPathComponent("Interface").path) {
+            return game.appendingPathComponent("Screenshots").path
+        }
+        return "/Applications/World of Warcraft/_forever_/Screenshots"
+    }
+
+    static var screenshotsDir: String {
+        get {
+            let saved = defaults.string(forKey: "screenshotsDir") ?? ""
+            return saved.isEmpty ? defaultScreenshotsDir : saved
+        }
+        set { defaults.set(newValue, forKey: "screenshotsDir") }
+    }
+    static var model: String {
+        get {
+            let saved = defaults.string(forKey: "model") ?? ""
+            return saved.isEmpty ? "claude-opus-5-5" : saved
+        }
+        set { defaults.set(newValue, forKey: "model") }
+    }
+    static var effort: String {
+        get { defaults.string(forKey: "effort") ?? "medium" }
+        set { defaults.set(newValue, forKey: "effort") }
+    }
+    /// "auto", "api" or "cli".
+    static var backend: String {
+        get { defaults.string(forKey: "backend") ?? "auto" }
+        set { defaults.set(newValue, forKey: "backend") }
+    }
+}
+
+/// The Anthropic API key lives in the login Keychain, never in a file.
+enum KeyStore {
+    private static let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "com.askai.companion",
+        kSecAttrAccount as String: "anthropic-api-key",
+    ]
+
+    static func load() -> String? {
+        var request = query
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data, let key = String(data: data, encoding: .utf8), !key.isEmpty else { return nil }
+        return key
+    }
+
+    static func save(_ key: String) {
+        SecItemDelete(query as CFDictionary)
+        var request = query
+        request[kSecValueData as String] = Data(key.utf8)
+        SecItemAdd(request as CFDictionary, nil)
+    }
+
+    static func remove() {
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+// MARK: - Reading the grid from a screenshot
+
+struct GrayImage {
+    let width: Int
+    let height: Int
+    let pixels: [UInt8]   // row 0 is the top of the image
+
+    init?(url: URL) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let w = image.width, h = image.height
+        guard w > 0, h > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: w * h)
+        let drawn = buffer.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                          bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            context.interpolationQuality = .none
+            context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drawn else { return nil }
+        width = w
+        height = h
+        pixels = buffer
+    }
+
+    func lum(_ x: Int, _ y: Int) -> Int {
+        Int(pixels[y * width + x])
+    }
+}
+
+enum Decoded {
+    case notOurs
+    case corrupt
+    case frame(kind: Int, id: Int, payload: Data)
+}
+
+func adler32(_ data: Data) -> UInt32 {
+    var a: UInt32 = 1, b: UInt32 = 0
+    for byte in data {
+        a = (a + UInt32(byte)) % 65521
+        b = (b + a) % 65521
+    }
+    return b << 16 | a
+}
+
+/// Centres of the alternating white/black timing cells at the start of a line.
+func timingCentres(_ values: [Bool], cell: Int, limit: Int?) -> [Double] {
+    var centres: [Double] = []
+    var start = 0
+    var index = 0
+    var i = 1
+    while i <= values.count {
+        if i == values.count || values[i] != values[start] {
+            let length = i - start
+            if values[start] != (index % 2 == 0) { break }
+            // The run after the last timing cell merges with the black margin.
+            if Double(length) < 0.5 * Double(cell) || Double(length) > 1.6 * Double(cell) { break }
+            centres.append(Double(start) + Double(length) / 2)
+            if let limit, centres.count == limit { break }
+            index += 1
+            start = i
+        }
+        i += 1
+    }
+    return centres
+}
+
+func decodeGrid(_ image: GrayImage) -> Decoded {
+    var threshold = 128
+    guard image.width >= 50, image.height >= 20, image.lum(1, 1) >= threshold else { return .notOurs }
+
+    // Size of the top-left (white) cell.
+    guard let cellW = (0..<min(image.width, 64)).first(where: { image.lum($0, 1) < threshold }),
+          let cellH = (0..<min(image.height, 64)).first(where: { image.lum(1, $0) < threshold }),
+          cellW >= 2, cellH >= 2 else { return .notOurs }
+
+    let y0 = cellH / 2
+    let row = (0..<min(image.width, cellW * (gridColumns + 4))).map { image.lum($0, y0) > threshold }
+    let colX = timingCentres(row, cell: cellW, limit: gridColumns + 1)
+    guard colX.count == gridColumns + 1 else { return .notOurs }
+    let x0 = cellW / 2
+    let column = (0..<image.height).map { image.lum(x0, $0) > threshold }
+    let rowY = timingCentres(column, cell: cellH, limit: nil)
+    guard rowY.count >= 2 else { return .notOurs }
+
+    // Refine the threshold from the timing cells.
+    var white = 0, black = 0, whites = 0, blacks = 0
+    for (i, x) in colX.enumerated() {
+        if i % 2 == 0 { white += image.lum(Int(x), y0); whites += 1 } else { black += image.lum(Int(x), y0); blacks += 1 }
+    }
+    threshold = (white / whites + black / blacks) / 2
+
+    let capacity = (rowY.count - 1) * gridColumns / 8
+
+    func read(_ count: Int) -> Data {
+        var out = Data(capacity: count)
+        var value: UInt8 = 0
+        var bits = 0
+        for y in rowY.dropFirst() {
+            for x in colX.dropFirst() {
+                value = value << 1 | (image.lum(Int(x), Int(y)) > threshold ? 1 : 0)
+                bits += 1
+                if bits == 8 {
+                    out.append(value)
+                    value = 0
+                    bits = 0
+                    if out.count == count { return out }
+                }
+            }
+        }
+        return out
+    }
+
+    guard capacity >= frameHeaderBytes else { return .notOurs }
+    let head = [UInt8](read(frameHeaderBytes))
+    guard head.count == frameHeaderBytes, head[0] == 0x41, head[1] == 0x49, head[2] == 1 else { return .notOurs }
+    let kind = Int(head[3])
+    let id = Int(head[4]) << 8 | Int(head[5])
+    let length = Int(head[6]) << 8 | Int(head[7])
+    let checksum = UInt32(head[8]) << 24 | UInt32(head[9]) << 16 | UInt32(head[10]) << 8 | UInt32(head[11])
+    guard frameHeaderBytes + length <= capacity else { return .corrupt }
+    let frame = read(frameHeaderBytes + length)
+    let payload = frame.subdata(in: frameHeaderBytes..<frame.count)
+    guard adler32(payload) == checksum else { return .corrupt }
+    return .frame(kind: kind, id: id, payload: payload)
+}
+
+// MARK: - Talking to Claude
+
+struct AskError: Error {
+    let message: String
+}
+
+final class Conversation {
+    var apiMessages: [[String: Any]] = []     // assistant content is kept exactly as returned
+    var cliTurns: [(speaker: String, text: String)] = []
+    var context: String?
+    var turns = 0
+
+    func reset() {
+        apiMessages = []
+        cliTurns = []
+        context = nil
+        turns = 0
+    }
+}
+
+enum Backend {
+    case api(key: String)
+    case cli(path: String)
+
+    static func findCLI() -> String? {
+        let home = NSHomeDirectory()
+        return ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "\(home)/.claude/local/claude"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// The connection to use with the current settings, or nil if none is set up.
+    static func current() -> Backend? {
+        let choice = Settings.backend
+        if choice != "cli", let key = KeyStore.load() { return .api(key: key) }
+        if choice != "api", let path = findCLI() { return .cli(path: path) }
+        return nil
+    }
+
+    var name: String {
+        switch self {
+        case .api: return "Anthropic API"
+        case .cli: return "Claude Code login"
+        }
+    }
+}
+
+func askAPI(key: String, conversation: Conversation, text: String) -> Result<String, AskError> {
+    conversation.apiMessages.append(["role": "user", "content": text])
+    func fail(_ message: String) -> Result<String, AskError> {
+        conversation.apiMessages.removeLast()
+        return .failure(AskError(message: message))
+    }
+
+    var request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
+    request.httpMethod = "POST"
+    request.timeoutInterval = 300
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue(key, forHTTPHeaderField: "x-api-key")
+    request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
+    request.setValue("server-side-fallback-2026-07-01", forHTTPHeaderField: "anthropic-beta")
+    let body: [String: Any] = [
+        "model": Settings.model,
+        "max_tokens": 16000,
+        "system": systemPrompt,
+        "output_config": ["effort": Settings.effort],
+        "fallbacks": "default",
+        "messages": conversation.apiMessages,
+    ]
+    guard let encoded = try? JSONSerialization.data(withJSONObject: body) else { return fail("Could not build the request.") }
+    request.httpBody = encoded
+
+    var responseData: Data?
+    var status = 0
+    var transportError: Error?
+    let done = DispatchSemaphore(value: 0)
+    URLSession.shared.dataTask(with: request) { data, response, error in
+        responseData = data
+        status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        transportError = error
+        done.signal()
+    }.resume()
+    done.wait()
+
+    if transportError != nil { return fail("Could not reach Claude. Check the internet connection.") }
+    let json = responseData.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+    if status != 200 {
+        let detail = (json?["error"] as? [String: Any])?["message"] as? String ?? "no details"
+        switch status {
+        case 401: return fail("Claude rejected the API key. Check it in the Ask AI settings.")
+        case 429: return fail("Claude is rate limited right now. Try again in a minute.")
+        default: return fail("Claude API error \(status): \(detail)")
+        }
+    }
+    guard let json, let content = json["content"] as? [[String: Any]] else { return fail("Claude sent an unreadable reply.") }
+    if json["stop_reason"] as? String == "refusal" { return fail("Claude declined to answer that one.") }
+    let answer = content.filter { $0["type"] as? String == "text" }.compactMap { $0["text"] as? String }.joined()
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if answer.isEmpty { return fail("Claude sent an empty reply.") }
+    conversation.apiMessages.append(["role": "assistant", "content": content])
+    return .success(answer)
+}
+
+func askCLI(path: String, conversation: Conversation, text: String) -> Result<String, AskError> {
+    conversation.cliTurns.append((speaker: "player", text: text))
+    func fail(_ message: String) -> Result<String, AskError> {
+        conversation.cliTurns.removeLast()
+        return .failure(AskError(message: message))
+    }
+
+    var prompt = text
+    if conversation.cliTurns.count > 1 {
+        let parts = conversation.cliTurns.map { "<\($0.speaker)>\n\($0.text)\n</\($0.speaker)>" }
+        prompt = "Our conversation so far, oldest first:\n\n" + parts.joined(separator: "\n\n") + "\n\nAnswer the player's last message."
+    }
+
+    let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("askai-companion")
+    try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = ["-p", "--model", Settings.model, "--effort", Settings.effort,
+                         "--system-prompt", systemPrompt, "--tools", "", "--no-session-persistence",
+                         "--output-format", "text"]
+    process.currentDirectoryURL = workDir
+    var environment = ProcessInfo.processInfo.environment
+    environment["PATH"] = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    process.environment = environment
+    let input = Pipe(), output = Pipe(), errors = Pipe()
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = errors
+
+    do { try process.run() } catch { return fail("Could not start Claude Code.") }
+    let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 300, execute: timeout)
+    input.fileHandleForWriting.write(Data(prompt.utf8))
+    try? input.fileHandleForWriting.close()
+    var errorData = Data()
+    let errorReader = DispatchGroup()
+    DispatchQueue.global().async(group: errorReader) { errorData = errors.fileHandleForReading.readDataToEndOfFile() }
+    let outputData = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    errorReader.wait()
+    timeout.cancel()
+
+    let answer = String(decoding: outputData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    if process.terminationStatus != 0 || answer.isEmpty {
+        let errorText = String(decoding: errorData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        var detail = (errorText.isEmpty ? answer : errorText).components(separatedBy: "\n").first ?? ""
+        if detail.isEmpty { detail = "no output" }
+        let lowered = detail.lowercased()
+        if lowered.contains("auth") || lowered.contains("login") {
+            detail += " - open Terminal, run `claude` and sign in with /login."
+        }
+        return fail("Claude Code: " + detail)
+    }
+    conversation.cliTurns.append((speaker: "assistant", text: answer))
+    return .success(answer)
+}
+
+/// Answers questions one at a time, off the main thread.
+final class Brain {
+    private let queue = DispatchQueue(label: "askai.brain")
+    private var conversations: [String: Conversation] = [:]
+    private let maxTurns = 20
+
+    func answer(payload: Data, completion: @escaping (Result<String, AskError>) -> Void) {
+        queue.async {
+            let result = self.answerNow(payload)
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func answerNow(_ payload: Data) -> Result<String, AskError> {
+        var fields = String(decoding: payload, as: UTF8.self).components(separatedBy: "\u{1f}")
+        while fields.count < 4 { fields.append("") }
+        let who = fields[0], flags = fields[1], question = fields[2], character = fields[3]
+
+        guard let backend = Backend.current() else {
+            return .failure(AskError(message: "Claude is not set up yet. Open Settings from the Ask AI menu-bar icon."))
+        }
+        let conversation = conversations[who] ?? Conversation()
+        conversations[who] = conversation
+        if flags.contains("reset") || conversation.turns >= maxTurns { conversation.reset() }
+
+        var text = question
+        if !character.isEmpty && character != conversation.context {
+            text = "<character>\n\(character)\n</character>\n\n\(question)"
+        }
+        let result: Result<String, AskError>
+        switch backend {
+        case .api(let key): result = askAPI(key: key, conversation: conversation, text: text)
+        case .cli(let path): result = askCLI(path: path, conversation: conversation, text: text)
+        }
+        if case .success = result {
+            conversation.context = character.isEmpty ? conversation.context : character
+            conversation.turns += 1
+        }
+        return result
+    }
+}
+
+// MARK: - Talking to the game
+
+enum Keyboard {
+    static var trusted: Bool { AXIsProcessTrusted() }
+
+    private static func post(_ code: CGKeyCode, down: Bool, flags: CGEventFlags, source: CGEventSource) {
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return }
+        event.flags = flags
+        event.post(tap: .cghidEventTap)
+        usleep(8000)
+    }
+
+    /// Presses `key` while holding `modifiers` (pairs of key code and flag), like a person would.
+    private static func chord(_ key: CGKeyCode, modifiers: [(CGKeyCode, CGEventFlags)]) -> Bool {
+        guard trusted, let source = CGEventSource(stateID: .combinedSessionState) else { return false }
+        var flags: CGEventFlags = []
+        for (code, flag) in modifiers {
+            flags.insert(flag)
+            post(code, down: true, flags: flags, source: source)
+        }
+        post(key, down: true, flags: flags, source: source)
+        usleep(20000)
+        post(key, down: false, flags: flags, source: source)
+        for (code, flag) in modifiers.reversed() {
+            flags.remove(flag)
+            post(code, down: false, flags: flags, source: source)
+        }
+        return true
+    }
+
+    /// Ctrl+Option+Shift+F9: the addon binds ALT-CTRL-SHIFT-F9.
+    static func pressHotkey() -> Bool {
+        chord(101, modifiers: [(59, .maskControl), (58, .maskAlternate), (56, .maskShift)])
+    }
+
+    /// Cmd+V.
+    static func pressPaste() -> Bool {
+        chord(9, modifiers: [(55, .maskCommand)])
+    }
+}
+
+func wowIsFront() -> Bool {
+    NSWorkspace.shared.frontmostApplication?.bundleIdentifier == wowBundleID
+}
+
+func encodeReply(id: Int, status: String, body: String) -> String {
+    "#AAI1#" + Data("\(id)\n\(status)\n\(body)".utf8).base64EncodedString() + "#END"
+}
+
+/// Hands answers to the game one at a time: hotkey, wait for "ready", paste.
+final class Delivery {
+    private(set) var outbox: [String] = []
+    private var waiting = false
+    private var ready = false
+    private var nextTry = Date.distantPast
+    private var deadline = Date.distantPast
+
+    var busy: Bool { !outbox.isEmpty }
+
+    func push(_ payload: String) { outbox.append(payload) }
+    func onReady() { ready = true }
+
+    func step() {
+        let now = Date()
+        if !waiting {
+            guard !outbox.isEmpty, now >= nextTry else { return }
+            guard wowIsFront() else { nextTry = now.addingTimeInterval(1); return }
+            ready = false
+            guard Keyboard.pressHotkey() else { nextTry = now.addingTimeInterval(5); return }
+            waiting = true
+            deadline = now.addingTimeInterval(4)
+        } else if ready {
+            waiting = false
+            nextTry = now.addingTimeInterval(2)
+            guard wowIsFront() else { return }
+            if paste(outbox[0]) {
+                outbox.removeFirst()
+                nextTry = now.addingTimeInterval(1)
+            }
+        } else if now > deadline {
+            // Busy typing, in combat, or the game missed the key: try again.
+            waiting = false
+            nextTry = now.addingTimeInterval(2)
+        }
+    }
+
+    private func paste(_ text: String) -> Bool {
+        let board = NSPasteboard.general
+        let previous = board.string(forType: .string)
+        board.clearContents()
+        board.setString(text, forType: .string)
+        let ours = board.changeCount
+        let pasted = Keyboard.pressPaste()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            guard board.changeCount == ours else { return }   // you copied something else meanwhile
+            board.clearContents()
+            if let previous { board.setString(previous, forType: .string) }
+        }
+        return pasted
+    }
+}
+
+/// Finds new screenshots that carry a message from the addon.
+final class ScreenshotWatcher {
+    private var folder = ""
+    private var seen: Set<String> = []
+    private var pending: [String: (size: Int, attempts: Int)] = [:]
+
+    private func list() -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
+        return names.filter { imageExtensions.contains(($0 as NSString).pathExtension.lowercased()) }
+    }
+
+    func poll() -> [(kind: Int, id: Int, payload: Data)] {
+        if folder != Settings.screenshotsDir {
+            folder = Settings.screenshotsDir
+            seen = Set(list())
+            pending = [:]
+            return []
+        }
+        var found: [(kind: Int, id: Int, payload: Data)] = []
+        for name in list() where !seen.contains(name) {
+            let path = (folder as NSString).appendingPathComponent(name)
+            let size = ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.intValue ?? 0
+            let state = pending[name] ?? (size: -1, attempts: 0)
+            if size == 0 || size != state.size {
+                pending[name] = (size: size, attempts: state.attempts)   // still being written
+                continue
+            }
+            var result = Decoded.corrupt
+            if let image = GrayImage(url: URL(fileURLWithPath: path)) { result = decodeGrid(image) }
+            switch result {
+            case .frame(let kind, let id, let payload):
+                try? FileManager.default.removeItem(atPath: path)   // our own grid screenshot, not one of yours
+                found.append((kind: kind, id: id, payload: payload))
+            case .corrupt where state.attempts < 3:
+                pending[name] = (size: size, attempts: state.attempts + 1)
+                continue
+            default:
+                break
+            }
+            seen.insert(name)
+            pending[name] = nil
+        }
+        return found
+    }
+}
+
+// MARK: - Settings window
+
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    private var window: NSWindow?
+    private let backendPopup = NSPopUpButton()
+    private let keyField = NSSecureTextField()
+    private let modelField = NSTextField()
+    private let effortPopup = NSPopUpButton()
+    private let folderField = NSTextField()
+    private let backends = [("auto", "Automatic"), ("api", "Anthropic API key"), ("cli", "Claude Code login")]
+    private let efforts = ["low", "medium", "high"]
+
+    func show() {
+        if window == nil { build() }
+        load()
+        NSApp.activate(ignoringOtherApps: true)
+        window?.center()
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func label(_ text: String) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.alignment = .right
+        return field
+    }
+
+    private func build() {
+        backendPopup.addItems(withTitles: backends.map { $0.1 })
+        effortPopup.addItems(withTitles: efforts.map { $0.capitalized })
+        for field in [keyField, modelField, folderField] {
+            field.widthAnchor.constraint(equalToConstant: 320).isActive = true
+        }
+
+        let removeKey = NSButton(title: "Remove Key", target: self, action: #selector(removeKey))
+        let keyRow = NSStackView(views: [keyField, removeKey])
+        let choose = NSButton(title: "Choose...", target: self, action: #selector(chooseFolder))
+        let folderRow = NSStackView(views: [folderField, choose])
+
+        let note = NSTextField(wrappingLabelWithString:
+            "Automatic uses the API key if one is saved, otherwise your Claude Code login. The key is stored in your Keychain.")
+        note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        note.textColor = .secondaryLabelColor
+
+        let save = NSButton(title: "Save", target: self, action: #selector(save))
+        save.keyEquivalent = "\r"
+
+        let grid = NSGridView(views: [
+            [label("Connect with:"), backendPopup],
+            [label("API key:"), keyRow],
+            [NSGridCell.emptyContentView, note],
+            [label("Model:"), modelField],
+            [label("Effort:"), effortPopup],
+            [label("Screenshots folder:"), folderRow],
+            [NSGridCell.emptyContentView, save],
+        ])
+        grid.rowSpacing = 10
+        grid.columnSpacing = 8
+        grid.column(at: 0).xPlacement = .trailing
+        grid.cell(for: save)?.xPlacement = .trailing
+        grid.translatesAutoresizingMaskIntoConstraints = false
+
+        let content = NSView()
+        content.addSubview(grid)
+        NSLayoutConstraint.activate([
+            grid.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            grid.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
+            grid.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            grid.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+        ])
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 300),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = "Ask AI Settings"
+        window.isReleasedWhenClosed = false
+        window.contentView = content
+        window.delegate = self
+        self.window = window
+    }
+
+    private func load() {
+        backendPopup.selectItem(at: backends.firstIndex { $0.0 == Settings.backend } ?? 0)
+        effortPopup.selectItem(at: efforts.firstIndex(of: Settings.effort) ?? 1)
+        modelField.stringValue = Settings.model
+        folderField.stringValue = Settings.screenshotsDir
+        keyField.stringValue = ""
+        keyField.placeholderString = KeyStore.load() == nil ? "sk-ant-..." : "Saved - type a new key to replace it"
+    }
+
+    @objc private func save() {
+        Settings.backend = backends[max(0, backendPopup.indexOfSelectedItem)].0
+        Settings.effort = efforts[max(0, effortPopup.indexOfSelectedItem)]
+        Settings.model = modelField.stringValue.trimmingCharacters(in: .whitespaces)
+        Settings.screenshotsDir = folderField.stringValue.trimmingCharacters(in: .whitespaces)
+        let key = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty { KeyStore.save(key) }
+        window?.close()
+    }
+
+    @objc private func removeKey() {
+        KeyStore.remove()
+        load()
+    }
+
+    @objc private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.directoryURL = URL(fileURLWithPath: folderField.stringValue)
+        if panel.runModal() == .OK, let url = panel.url {
+            folderField.stringValue = url.path
+        }
+    }
+}
+
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var statusItem: NSStatusItem!
+    private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let connectionLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let permissionItem = NSMenuItem(title: "Allow Key Presses (Accessibility)...", action: #selector(openAccessibility), keyEquivalent: "")
+    private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
+
+    private let settings = SettingsWindowController()
+    private let watcher = ScreenshotWatcher()
+    private let delivery = Delivery()
+    private let brain = Brain()
+    private var thinking = 0
+    private var wowRunning = false
+    private var lastRunningCheck = Date.distantPast
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let me = NSRunningApplication.current
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        if others.contains(where: { $0 != me }) {
+            NSApp.terminate(nil)
+            return
+        }
+
+        buildMainMenu()
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let image = NSImage(systemSymbolName: "bubble.left.and.bubble.right", accessibilityDescription: "Ask AI") {
+            image.isTemplate = true
+            statusItem.button?.image = image
+        } else {
+            statusItem.button?.title = "AI"
+        }
+
+        let menu = NSMenu()
+        menu.delegate = self
+        permissionItem.target = self
+        loginItem.target = self
+        let settingsItem = NSMenuItem(title: "Settings...", action: #selector(openSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(statusLine)
+        menu.addItem(connectionLine)
+        menu.addItem(permissionItem)
+        menu.addItem(.separator())
+        menu.addItem(settingsItem)
+        menu.addItem(loginItem)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit Ask AI", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        statusItem.menu = menu
+
+        if !Keyboard.trusted {
+            // Shows the system prompt that leads to the Accessibility settings.
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            AXIsProcessTrustedWithOptions(options)
+        }
+        if Backend.current() == nil { settings.show() }
+
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// Text fields only get Cmd+C/V/X/A when an Edit menu exists.
+    private func buildMainMenu() {
+        let main = NSMenu()
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        main.addItem(editItem)
+        NSApp.mainMenu = main
+    }
+
+    private func tick() {
+        let now = Date()
+        if now.timeIntervalSince(lastRunningCheck) > 2 {
+            lastRunningCheck = now
+            wowRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: wowBundleID).isEmpty
+        }
+        guard wowRunning else { return }
+
+        for message in watcher.poll() {
+            switch message.kind {
+            case kindQuestion:
+                thinking += 1
+                brain.answer(payload: message.payload) { [weak self] result in
+                    guard let self else { return }
+                    self.thinking -= 1
+                    switch result {
+                    case .success(let answer): self.delivery.push(encodeReply(id: message.id, status: "ok", body: answer))
+                    case .failure(let error): self.delivery.push(encodeReply(id: message.id, status: "error", body: error.message))
+                    }
+                }
+            case kindReady:
+                delivery.onReady()
+            case kindPing:
+                let via = Backend.current().map { "Claude is connected through the \($0.name)." }
+                    ?? "Claude is not set up yet - open Settings from the menu-bar icon."
+                delivery.push(encodeReply(id: message.id, status: "ok", body: "The bridge works. " + via))
+            default:
+                break
+            }
+        }
+        delivery.step()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if !Keyboard.trusted {
+            statusLine.title = "Needs permission to press keys"
+        } else if thinking > 0 {
+            statusLine.title = "Claude is thinking..."
+        } else if delivery.busy {
+            statusLine.title = "Answer waiting for the game"
+        } else if !wowRunning {
+            statusLine.title = "Waiting for World of Warcraft"
+        } else {
+            statusLine.title = "Ready"
+        }
+        connectionLine.title = Backend.current().map { "Claude: \($0.name)" } ?? "Claude: not set up"
+        permissionItem.isHidden = Keyboard.trusted
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    @objc private func openSettings() {
+        settings.show()
+    }
+
+    @objc private func openAccessibility() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func toggleLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Could not change Start at Login"
+            alert.informativeText = error.localizedDescription + "\n\nYou can also add Ask AI under System Settings > General > Login Items."
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+    }
+}
+
+// MARK: - Entry point
+
+if let flag = CommandLine.arguments.firstIndex(of: "--decode"), CommandLine.arguments.count > flag + 1 {
+    // Developer check: print what a screenshot decodes to.
+    guard let image = GrayImage(url: URL(fileURLWithPath: CommandLine.arguments[flag + 1])) else {
+        print("unreadable image")
+        exit(2)
+    }
+    switch decodeGrid(image) {
+    case .frame(let kind, let id, let payload):
+        print("frame kind=\(kind) id=\(id) bytes=\(payload.count) adler=\(adler32(payload))")
+        exit(0)
+    case .corrupt:
+        print("corrupt")
+    case .notOurs:
+        print("not an Ask AI screenshot")
+    }
+    exit(1)
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

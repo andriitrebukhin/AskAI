@@ -1,0 +1,12 @@
+## Interface: 16001, 160001
+## Title: Ask AI
+## Notes: Adds an "Ask AI" chat tab. Ask Claude about linked items and quests with your character as context. Needs the companion app running.
+## Author: Andrii
+## Version: 1.0.0
+## SavedVariablesPerCharacter: AskAIDB
+## IconTexture: Interface\AddOns\AskAI\icon.tga
+
+Codec.lua
+Beacon.lua
+Context.lua
+AskAI.lua

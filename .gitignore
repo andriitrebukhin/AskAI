@@ -1,0 +1,9 @@
+# Built app (rebuild with companion/macos/build.sh)
+companion/Ask AI.app/
+
+# Local settings for the Terminal script; may hold an API key
+companion/config.json
+
+__pycache__/
+*.iconset/
+.DS_Store
