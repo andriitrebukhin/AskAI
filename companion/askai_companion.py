@@ -36,6 +36,7 @@ COLS = 200  # data columns in the grid; must match Beacon.lua
 HEADER = 12
 KIND_QUESTION, KIND_READY, KIND_PING = 1, 2, 3
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".tga", ".bmp")
+RECENT_MESSAGE_WINDOW = 120  # seconds before start-up within which screenshots are still read
 
 DEFAULT_CONFIG = {
     "backend": "auto",          # auto | api | cli
@@ -511,7 +512,16 @@ class Brain:
 class ScreenshotWatcher:
     def __init__(self, folder):
         self.folder = folder
-        self.seen = set(self.list())
+        # Screenshots taken shortly before start-up may be questions asked while
+        # the companion was not running yet: only older ones are skipped.
+        cutoff = time.time() - RECENT_MESSAGE_WINDOW
+        self.seen = set()
+        for name in self.list():
+            try:
+                if os.path.getmtime(os.path.join(folder, name)) < cutoff:
+                    self.seen.add(name)
+            except OSError:
+                pass
         self.pending = {}  # name -> (size, attempts)
 
     def list(self):

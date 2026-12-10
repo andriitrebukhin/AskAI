@@ -19,6 +19,8 @@ let frameHeaderBytes = 12
 let kindQuestion = 1, kindReady = 2, kindPing = 3
 let wowBundleID = "com.blizzard.worldofwarcraft"
 let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "tga", "bmp"]
+/// Seconds before start-up within which screenshots are still read as messages.
+let recentMessageWindow: TimeInterval = 120
 
 /// How long answers should be; the keys are stored in the settings.
 let answerLengths: [(key: String, title: String, rule: String)] = [
@@ -586,7 +588,14 @@ final class ScreenshotWatcher {
     func poll() -> [(kind: Int, id: Int, payload: Data)] {
         if folder != Settings.screenshotsDir {
             folder = Settings.screenshotsDir
-            seen = Set(list())
+            // Screenshots taken shortly before the app started may be questions
+            // asked while it was not running yet: only older ones are skipped.
+            let cutoff = Date().addingTimeInterval(-recentMessageWindow)
+            seen = Set(list().filter { name in
+                let path = (folder as NSString).appendingPathComponent(name)
+                let modified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+                return (modified ?? .distantPast) < cutoff
+            })
             pending = [:]
             return []
         }
