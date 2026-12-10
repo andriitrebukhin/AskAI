@@ -1,5 +1,5 @@
 // Ask AI companion: a menu-bar app that connects the Ask AI World of Warcraft
-// addon to Claude. See ../../README.md for how the bridge works.
+// addon to Claude or ChatGPT. See ../../README.md for how the bridge works.
 //
 // Game -> app: the addon draws the question as a black/white grid and takes a
 // screenshot; this app reads the grid from the Screenshots folder and deletes it.
@@ -99,7 +99,19 @@ enum Settings {
         get { defaults.string(forKey: "answerLength") ?? "normal" }
         set { defaults.set(newValue, forKey: "answerLength") }
     }
-    /// Free-text preferences added to the instructions for Claude.
+    /// "claude" or "openai".
+    static var provider: String {
+        get { defaults.string(forKey: "provider") ?? "claude" }
+        set { defaults.set(newValue, forKey: "provider") }
+    }
+    static var openAIModel: String {
+        get {
+            let saved = defaults.string(forKey: "openAIModel") ?? ""
+            return saved.isEmpty ? "gpt-6.2-astra" : saved
+        }
+        set { defaults.set(newValue, forKey: "openAIModel") }
+    }
+    /// Free-text preferences added to the instructions for the AI.
     static var instructions: String {
         get { defaults.string(forKey: "instructions") ?? "" }
         set { defaults.set(newValue, forKey: "instructions") }
@@ -111,15 +123,22 @@ enum Settings {
     }
 }
 
-/// The Anthropic API key lives in the login Keychain, never in a file.
-enum KeyStore {
-    private static let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "com.askai.companion",
-        kSecAttrAccount as String: "anthropic-api-key",
-    ]
+/// API keys live in the login Keychain, never in a file.
+struct KeyStore {
+    static let anthropic = KeyStore(account: "anthropic-api-key")
+    static let openAI = KeyStore(account: "openai-api-key")
 
-    static func load() -> String? {
+    let account: String
+    private var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.askai.companion",
+         kSecAttrAccount as String: account]
+    }
+
+    func load() -> String? {
+        #if ASKAI_TEST
+        return nil   // tests never touch the real Keychain
+        #endif
         var request = query
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -129,14 +148,14 @@ enum KeyStore {
         return key
     }
 
-    static func save(_ key: String) {
+    func save(_ key: String) {
         SecItemDelete(query as CFDictionary)
         var request = query
         request[kSecValueData as String] = Data(key.utf8)
         SecItemAdd(request as CFDictionary, nil)
     }
 
-    static func remove() {
+    func remove() {
         SecItemDelete(query as CFDictionary)
     }
 }
@@ -270,7 +289,7 @@ func decodeGrid(_ image: GrayImage) -> Decoded {
     return .frame(kind: kind, id: id, payload: payload)
 }
 
-// MARK: - Talking to Claude
+// MARK: - Talking to the AI
 
 struct AskError: Error {
     let message: String
@@ -279,12 +298,16 @@ struct AskError: Error {
 final class Conversation {
     var apiMessages: [[String: Any]] = []     // assistant content is kept exactly as returned
     var cliTurns: [(speaker: String, text: String)] = []
+    var openAIInput: [[String: Any]] = []     // plain user and assistant messages
+    var backendName: String?                  // a switch of connection starts afresh
     var context: String?
     var turns = 0
 
     func reset() {
         apiMessages = []
         cliTurns = []
+        openAIInput = []
+        backendName = nil
         context = nil
         turns = 0
     }
@@ -293,6 +316,7 @@ final class Conversation {
 enum Backend {
     case api(key: String)
     case cli(path: String)
+    case openAI(key: String)
 
     static func findCLI() -> String? {
         let home = NSHomeDirectory()
@@ -302,8 +326,9 @@ enum Backend {
 
     /// The connection to use with the current settings, or nil if none is set up.
     static func current() -> Backend? {
+        if Settings.provider == "openai" { return KeyStore.openAI.load().map { .openAI(key: $0) } }
         let choice = Settings.backend
-        if choice != "cli", let key = KeyStore.load() { return .api(key: key) }
+        if choice != "cli", let key = KeyStore.anthropic.load() { return .api(key: key) }
         if choice != "api", let path = findCLI() { return .cli(path: path) }
         return nil
     }
@@ -312,8 +337,18 @@ enum Backend {
         switch self {
         case .api: return "Anthropic API"
         case .cli: return "Claude Code login"
+        case .openAI: return "OpenAI API"
         }
     }
+
+    /// The AI's name, for messages to the player.
+    var aiName: String {
+        if case .openAI = self { return "ChatGPT" }
+        return "Claude"
+    }
+
+    /// The AI that the settings point at, set up or not.
+    static var chosenAIName: String { Settings.provider == "openai" ? "ChatGPT" : "Claude" }
 }
 
 func askAPI(key: String, conversation: Conversation, text: String) -> Result<String, AskError> {
@@ -369,6 +404,74 @@ func askAPI(key: String, conversation: Conversation, text: String) -> Result<Str
         .trimmingCharacters(in: .whitespacesAndNewlines)
     if answer.isEmpty { return fail("Claude sent an empty reply.") }
     conversation.apiMessages.append(["role": "assistant", "content": content])
+    return .success(answer)
+}
+
+/// Sends a request and waits for the reply; returns the status code, the parsed JSON and whether it arrived at all.
+func postJSON(_ request: URLRequest) -> (status: Int, json: [String: Any]?, reached: Bool) {
+    var responseData: Data?
+    var status = 0
+    var transportError: Error?
+    let done = DispatchSemaphore(value: 0)
+    URLSession.shared.dataTask(with: request) { data, response, error in
+        responseData = data
+        status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        transportError = error
+        done.signal()
+    }.resume()
+    done.wait()
+    let json = responseData.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+    return (status, json, transportError == nil)
+}
+
+/// ChatGPT through the OpenAI Responses API. Nothing is stored at OpenAI
+/// (`store: false`); the conversation is resent as plain messages each time.
+func askOpenAI(key: String, conversation: Conversation, text: String) -> Result<String, AskError> {
+    conversation.openAIInput.append(["role": "user", "content": text])
+    func fail(_ message: String) -> Result<String, AskError> {
+        conversation.openAIInput.removeLast()
+        return .failure(AskError(message: message))
+    }
+
+    var request = URLRequest(url: URL(string: "https://api.openai.com/v1/responses")!)
+    request.httpMethod = "POST"
+    request.timeoutInterval = 300
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    let body: [String: Any] = [
+        "model": Settings.openAIModel,
+        "instructions": systemPrompt(),
+        "input": conversation.openAIInput,
+        "reasoning": ["effort": Settings.effort],
+        "max_output_tokens": 16000,
+        "store": false,
+    ]
+    guard let encoded = try? JSONSerialization.data(withJSONObject: body) else { return fail("Could not build the request.") }
+    request.httpBody = encoded
+
+    let (status, json, reached) = postJSON(request)
+    if !reached { return fail("Could not reach ChatGPT. Check the internet connection.") }
+    if status != 200 {
+        let detail = (json?["error"] as? [String: Any])?["message"] as? String ?? "no details"
+        switch status {
+        case 401: return fail("OpenAI rejected the API key. Check it in the Ask AI settings.")
+        case 429: return fail("ChatGPT is rate limited or out of credit: \(detail)")
+        default: return fail("OpenAI API error \(status): \(detail)")
+        }
+    }
+    guard let json, let output = json["output"] as? [[String: Any]] else { return fail("ChatGPT sent an unreadable reply.") }
+    let parts = output.filter { $0["type"] as? String == "message" }
+        .flatMap { ($0["content"] as? [[String: Any]]) ?? [] }
+    let answer = parts.filter { $0["type"] as? String == "output_text" }.compactMap { $0["text"] as? String }.joined()
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if answer.isEmpty {
+        if parts.contains(where: { $0["type"] as? String == "refusal" }) { return fail("ChatGPT declined to answer that one.") }
+        if let reason = (json["incomplete_details"] as? [String: Any])?["reason"] as? String {
+            return fail("ChatGPT stopped before answering (\(reason)).")
+        }
+        return fail("ChatGPT sent an empty reply.")
+    }
+    conversation.openAIInput.append(["role": "assistant", "content": answer])
     return .success(answer)
 }
 
@@ -449,11 +552,14 @@ final class Brain {
         let who = fields[0], flags = fields[1], question = fields[2], character = fields[3]
 
         guard let backend = Backend.current() else {
-            return .failure(AskError(message: "Claude is not set up yet. Open Settings from the Ask AI menu-bar icon."))
+            return .failure(AskError(message: "\(Backend.chosenAIName) is not set up yet. Open Settings from the Ask AI menu-bar icon."))
         }
         let conversation = conversations[who] ?? Conversation()
         conversations[who] = conversation
-        if flags.contains("reset") || conversation.turns >= maxTurns { conversation.reset() }
+        if flags.contains("reset") || conversation.turns >= maxTurns || conversation.backendName != backend.name {
+            conversation.reset()
+            conversation.backendName = backend.name
+        }
 
         var text = question
         if !character.isEmpty && character != conversation.context {
@@ -463,6 +569,7 @@ final class Brain {
         switch backend {
         case .api(let key): result = askAPI(key: key, conversation: conversation, text: text)
         case .cli(let path): result = askCLI(path: path, conversation: conversation, text: text)
+        case .openAI(let key): result = askOpenAI(key: key, conversation: conversation, text: text)
         }
         if case .success = result {
             conversation.context = character.isEmpty ? conversation.context : character
@@ -631,15 +738,22 @@ final class ScreenshotWatcher {
 
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
+    private let providerPopup = NSPopUpButton()
     private let backendPopup = NSPopUpButton()
     private let keyField = NSSecureTextField()
     private let modelField = NSTextField()
+    private let openAIKeyField = NSSecureTextField()
+    private let openAIModelField = NSTextField()
+    private var grid: NSGridView!
+    private var claudeRows: [Int] = []
+    private var openAIRows: [Int] = []
     private let effortPopup = NSPopUpButton()
     private let folderField = NSTextField()
     private let lengthPopup = NSPopUpButton()
     private let instructionsField = NSTextField()
     private let backends = [("auto", "Automatic"), ("api", "Anthropic API key"), ("cli", "Claude Code login")]
     private let efforts = ["low", "medium", "high"]
+    private let providers = [("claude", "Claude"), ("openai", "ChatGPT")]
 
     func show() {
         if window == nil { build() }
@@ -656,10 +770,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     private func build() {
+        providerPopup.addItems(withTitles: providers.map { $0.1 })
+        providerPopup.target = self
+        providerPopup.action = #selector(providerChanged)
         backendPopup.addItems(withTitles: backends.map { $0.1 })
         effortPopup.addItems(withTitles: efforts.map { $0.capitalized })
         lengthPopup.addItems(withTitles: answerLengths.map { $0.title })
-        for field in [keyField, modelField, folderField, instructionsField] {
+        for field in [keyField, modelField, openAIKeyField, openAIModelField, folderField, instructionsField] {
             field.widthAnchor.constraint(equalToConstant: 320).isActive = true
         }
         // A few wrapping lines for the player's own instructions.
@@ -671,6 +788,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         let removeKey = NSButton(title: "Remove Key", target: self, action: #selector(removeKey))
         let keyRow = NSStackView(views: [keyField, removeKey])
+        let removeOpenAIKey = NSButton(title: "Remove Key", target: self, action: #selector(removeOpenAIKey))
+        let openAIKeyRow = NSStackView(views: [openAIKeyField, removeOpenAIKey])
         let choose = NSButton(title: "Choose...", target: self, action: #selector(chooseFolder))
         let folderRow = NSStackView(views: [folderField, choose])
 
@@ -678,15 +797,24 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             "Automatic uses the API key if one is saved, otherwise your Claude Code login. The key is stored in your Keychain.")
         note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         note.textColor = .secondaryLabelColor
+        let openAINote = NSTextField(wrappingLabelWithString:
+            "Needs an OpenAI API key (platform.openai.com), billed per use. A ChatGPT Plus subscription does not include one. The key is stored in your Keychain.")
+        openAINote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        openAINote.textColor = .secondaryLabelColor
+        for text in [note, openAINote] { text.preferredMaxLayoutWidth = 400 }
 
         let save = NSButton(title: "Save", target: self, action: #selector(save))
         save.keyEquivalent = "\r"
 
         let grid = NSGridView(views: [
-            [label("Connect with:"), backendPopup],
+            [label("AI:"), providerPopup],
+            [label("Connect with:"), backendPopup],          // rows 1-4: Claude
             [label("API key:"), keyRow],
             [NSGridCell.emptyContentView, note],
             [label("Model:"), modelField],
+            [label("OpenAI API key:"), openAIKeyRow],        // rows 5-7: ChatGPT
+            [NSGridCell.emptyContentView, openAINote],
+            [label("Model:"), openAIModelField],
             [label("Effort:"), effortPopup],
             [label("Answer length:"), lengthPopup],
             [label("Your instructions:"), instructionsField],
@@ -698,6 +826,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         grid.column(at: 0).xPlacement = .trailing
         grid.cell(for: save)?.xPlacement = .trailing
         grid.translatesAutoresizingMaskIntoConstraints = false
+        self.grid = grid
+        claudeRows = [1, 2, 3, 4]
+        openAIRows = [5, 6, 7]
 
         let content = NSView()
         content.addSubview(grid)
@@ -717,7 +848,27 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.window = window
     }
 
+    /// Shows only the rows for the chosen AI.
+    private func showProviderRows() {
+        let openAI = providers[max(0, providerPopup.indexOfSelectedItem)].0 == "openai"
+        for row in claudeRows { grid.row(at: row).isHidden = openAI }
+        for row in openAIRows { grid.row(at: row).isHidden = !openAI }
+        if let window, let content = window.contentView {
+            content.layoutSubtreeIfNeeded()
+            window.setContentSize(content.fittingSize)   // no gap where the hidden rows were
+        }
+    }
+
+    @objc private func providerChanged() {
+        showProviderRows()
+    }
+
     private func load() {
+        providerPopup.selectItem(at: providers.firstIndex { $0.0 == Settings.provider } ?? 0)
+        showProviderRows()
+        openAIModelField.stringValue = Settings.openAIModel
+        openAIKeyField.stringValue = ""
+        openAIKeyField.placeholderString = KeyStore.openAI.load() == nil ? "sk-..." : "Saved - type a new key to replace it"
         backendPopup.selectItem(at: backends.firstIndex { $0.0 == Settings.backend } ?? 0)
         effortPopup.selectItem(at: efforts.firstIndex(of: Settings.effort) ?? 1)
         lengthPopup.selectItem(at: answerLengths.firstIndex { $0.key == Settings.answerLength } ?? 1)
@@ -725,10 +876,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         modelField.stringValue = Settings.model
         folderField.stringValue = Settings.screenshotsDir
         keyField.stringValue = ""
-        keyField.placeholderString = KeyStore.load() == nil ? "sk-ant-..." : "Saved - type a new key to replace it"
+        keyField.placeholderString = KeyStore.anthropic.load() == nil ? "sk-ant-..." : "Saved - type a new key to replace it"
     }
 
     @objc private func save() {
+        Settings.provider = providers[max(0, providerPopup.indexOfSelectedItem)].0
+        Settings.openAIModel = openAIModelField.stringValue.trimmingCharacters(in: .whitespaces)
+        let openAIKey = openAIKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !openAIKey.isEmpty { KeyStore.openAI.save(openAIKey) }
         Settings.backend = backends[max(0, backendPopup.indexOfSelectedItem)].0
         Settings.effort = efforts[max(0, effortPopup.indexOfSelectedItem)]
         Settings.answerLength = answerLengths[max(0, lengthPopup.indexOfSelectedItem)].key
@@ -736,12 +891,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         Settings.model = modelField.stringValue.trimmingCharacters(in: .whitespaces)
         Settings.screenshotsDir = folderField.stringValue.trimmingCharacters(in: .whitespaces)
         let key = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !key.isEmpty { KeyStore.save(key) }
+        if !key.isEmpty { KeyStore.anthropic.save(key) }
         window?.close()
     }
 
     @objc private func removeKey() {
-        KeyStore.remove()
+        KeyStore.anthropic.remove()
+        load()
+    }
+
+    @objc private func removeOpenAIKey() {
+        KeyStore.openAI.remove()
         load()
     }
 
@@ -854,8 +1014,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case kindReady:
                 delivery.onReady()
             case kindPing:
-                let via = Backend.current().map { "Claude is connected through the \($0.name)." }
-                    ?? "Claude is not set up yet - open Settings from the menu-bar icon."
+                let via = Backend.current().map { "\($0.aiName) is connected through the \($0.name)." }
+                    ?? "\(Backend.chosenAIName) is not set up yet - open Settings from the menu-bar icon."
                 delivery.push(encodeReply(id: message.id, status: "ok", body: "The bridge works. " + via))
             default:
                 break
@@ -868,7 +1028,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !Keyboard.trusted {
             statusLine.title = "Needs permission to press keys"
         } else if thinking > 0 {
-            statusLine.title = "Claude is thinking..."
+            statusLine.title = "\(Backend.chosenAIName) is thinking..."
         } else if delivery.busy {
             statusLine.title = "Answer waiting for the game"
         } else if !wowRunning {
@@ -876,7 +1036,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             statusLine.title = "Ready"
         }
-        connectionLine.title = Backend.current().map { "Claude: \($0.name)" } ?? "Claude: not set up"
+        connectionLine.title = Backend.current().map { "\($0.aiName): \($0.name)" } ?? "\(Backend.chosenAIName): not set up"
         permissionItem.isHidden = Keyboard.trusted
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
@@ -928,8 +1088,12 @@ if let flag = CommandLine.arguments.firstIndex(of: "--decode"), CommandLine.argu
     exit(1)
 }
 
+#if ASKAI_TEST
+runTests()   // developer build with a test harness: swiftc -D ASKAI_TEST main.swift <tests>.swift
+#else
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()
+#endif

@@ -1,6 +1,6 @@
 # Ask AI
 
-An "Ask AI" chat tab for WoW Forever. Ask Claude about your character, with
+An "Ask AI" chat tab for WoW Forever. Ask Claude or ChatGPT about your character, with
 Shift+Clicked items and quests as context:
 
 - "is [item] better for me than what I wear?"
@@ -20,7 +20,7 @@ WoW addons cannot use the internet, so a small companion app on your Mac does it
 1. You ask in game. The addon flashes your question as a black-and-white grid in
    the top-left corner for a couple of frames and takes a screenshot.
 2. The companion sees the screenshot, reads the question, deletes the screenshot
-   and asks Claude.
+   and asks the AI.
 3. When the answer is ready (and WoW is the front window) the companion presses
    Ctrl+Option+Shift+F9. The addon briefly focuses a hidden text box, and the
    companion pastes the answer in with Cmd+V and puts your clipboard back.
@@ -32,7 +32,8 @@ and not typing in chat.
 
 - World of Warcraft, Forever client.
 - A Mac running macOS 13 or later (the companion app is Mac-only for now).
-- A Claude account: an Anthropic API key, or a Claude subscription with Claude Code.
+- One of: an Anthropic API key, a Claude subscription with Claude Code, or an
+  OpenAI API key for ChatGPT.
 
 ## Install
 
@@ -64,10 +65,15 @@ Download both files from the latest
 4. **Allow key presses:** turn on "Ask AI" under System Settings > Privacy &
    Security > Accessibility. The app asks on first launch, and its menu has a
    shortcut to that page while the permission is missing.
-5. **Connect Claude** (menu-bar icon > Settings...), one of:
-   - Paste an Anthropic API key. It is stored in your Keychain and billed per use.
-   - Or use your Claude subscription through Claude Code: open Terminal, run
-     `claude` and sign in with `/login` if it asks. No key needed.
+5. **Connect an AI** (menu-bar icon > Settings...). Choose **Claude** or
+   **ChatGPT** under **AI**, then:
+   - Claude: paste an Anthropic API key (billed per use), or use your Claude
+     subscription through Claude Code: open Terminal, run `claude` and sign in
+     with `/login` if it asks. No key needed then.
+   - ChatGPT: paste an OpenAI API key from platform.openai.com, billed per use.
+     A ChatGPT Plus subscription does not include API access.
+
+   Keys are stored in your Keychain.
 6. If your game is not in `/Applications/World of Warcraft`, set the
    **Screenshots folder** in Settings to `<game>/_forever_/Screenshots`.
 7. Tick **Start at Login** in the menu so you never have to open the app again.
@@ -96,15 +102,16 @@ the app, turn its Accessibility permission off and on again.
 
 ## Settings
 
-Menu-bar icon > Settings...: how to connect to Claude, the model (default
-`claude-opus-5-5`), effort (`Low` is faster, `High` thinks more) and the
+Menu-bar icon > Settings...: which AI to use and how to connect to it, the model
+(defaults `claude-opus-5-5` for Claude and `gpt-6.2-astra` for ChatGPT;
+`gpt-6.2-sol` is a cheaper ChatGPT model), effort (`Low` is faster, `High` thinks more) and the
 Screenshots folder if yours is somewhere else.
 
-To change how Claude answers, set **Answer length** (Short: 1 to 3 lines,
+To change how the AI answers, set **Answer length** (Short: 1 to 3 lines,
 Normal: 2 to 6, Detailed: with reasoning and tips) and write anything else under
 **Your instructions**, in plain words: "No greetings", "Always answer in
 English", "Give coordinates for every quest step". Changes apply to the next
-question.
+question. Switching between Claude and ChatGPT starts a new conversation.
 
 If the grid is not read reliably, raise the cell size in game with
 `/run AskAIDB.cell = 5` and `/reload`.

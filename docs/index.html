@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ask AI for WoW Forever</title>
-<meta name="description" content="An in-game chat tab for asking Claude about your character, items and quests in WoW Forever.">
+<meta name="description" content="An in-game chat tab for asking Claude or ChatGPT about your character, items and quests in WoW Forever.">
 <meta property="og:title" content="Ask AI for WoW Forever">
-<meta property="og:description" content="An in-game chat tab for asking Claude about your character, items and quests.">
+<meta property="og:description" content="An in-game chat tab for asking Claude or ChatGPT about your character, items and quests.">
 <meta property="og:image" content="https://andrii.is-a.dev/AskAI/icon.png">
 <meta name="color-scheme" content="dark">
 <link rel="icon" type="image/png" href="icon.png">
@@ -150,13 +150,13 @@
 
     <main id="top" class="hero-grid">
       <div>
-        <h1>Ask Claude,<br><span>without leaving the game.</span></h1>
+        <h1>Ask Claude or ChatGPT,<br><span>without leaving the game.</span></h1>
         <p class="lede">An "Ask AI" chat tab for WoW Forever. Shift+Click an item or a quest, ask your question, and get an answer that already knows your character.</p>
         <div class="actions">
           <a class="button" href="https://github.com/andriitrebukhin/AskAI/releases/latest">Download</a>
           <a class="button ghost" href="#install">How to install</a>
         </div>
-        <p class="fine">Free and open source. Needs a Mac and a Claude account.</p>
+        <p class="fine">Free and open source. Needs a Mac and a Claude or OpenAI account.</p>
       </div>
 
       <figure>
@@ -213,7 +213,7 @@
     <p class="sub">Addons cannot reach the internet, so a small menu-bar app on your Mac carries the message. No reloads, no copy and paste.</p>
     <div class="cards">
       <div class="card"><div class="num">1</div><h3>You ask in game</h3><p>The addon flashes your question as a small black-and-white grid in the corner of the screen and takes a screenshot.</p></div>
-      <div class="card"><div class="num">2</div><h3>The app asks Claude</h3><p>The companion app reads the grid, deletes that screenshot and sends your question to Claude.</p></div>
+      <div class="card"><div class="num">2</div><h3>The app asks the AI</h3><p>The companion app reads the grid, deletes that screenshot and sends your question to Claude or ChatGPT, whichever you chose.</p></div>
       <div class="card"><div class="num">3</div><h3>The answer appears in chat</h3><p>The app pastes the reply into a hidden box in the addon, which prints it in the Ask AI tab, with item and quest names clickable.</p></div>
     </div>
   </div>
@@ -225,14 +225,14 @@
       <h2>Install</h2>
       <p class="sub">Two downloads from the latest release: the addon and the companion app.</p>
       <p><a class="button" href="https://github.com/andriitrebukhin/AskAI/releases/latest">Get the latest release</a></p>
-      <p class="fine">You need the WoW Forever client, macOS 13 or later, and either an Anthropic API key or a Claude subscription with Claude Code.</p>
+      <p class="fine">You need the WoW Forever client, macOS 13 or later, and one of: an Anthropic API key, a Claude subscription with Claude Code, or an OpenAI API key for ChatGPT.</p>
       <p class="fine"><a href="https://github.com/andriitrebukhin/AskAI#install">Full instructions in the README</a></p>
     </div>
     <ol class="steps">
       <li><b>Add the addon</b><span>Unzip <code>AskAI-&lt;version&gt;.zip</code> and move the <code>AskAI</code> folder into <code class="path">World of Warcraft/_forever_/Interface/AddOns/</code>.</span></li>
       <li><b>Open the companion app</b><span>Unzip it, move <b style="display:inline">Ask AI</b> to Applications and open it. It lives in the menu bar. macOS asks you to allow it under Privacy &amp; Security the first time.</span></li>
       <li><b>Allow key presses</b><span>Turn on Ask AI under System Settings &gt; Privacy &amp; Security &gt; Accessibility, so it can deliver answers into the game.</span></li>
-      <li><b>Connect Claude</b><span>In the app's Settings, paste an API key (kept in your Keychain) or use your Claude Code sign-in.</span></li>
+      <li><b>Connect an AI</b><span>In the app's Settings, choose Claude or ChatGPT and paste its API key (kept in your Keychain). For Claude you can use your Claude Code sign-in instead.</span></li>
       <li><b>Try it</b><span>In game, type <code>/ai test</code>. "The bridge works" should show up in the Ask AI tab.</span></li>
     </ol>
   </div>
@@ -245,7 +245,7 @@
     <div class="notes">
       <div class="note"><h3>It sends key presses to the game</h3><p>To deliver an answer the app presses a hotkey and pastes text into the game window. That is input automation, and game rules on it can be strict. Use it at your own risk.</p></div>
       <div class="note"><h3>Mac only, for now</h3><p>The addon runs anywhere the game does, but the companion app exists only for macOS. There is no Windows version yet.</p></div>
-      <div class="note"><h3>You bring your own Claude account</h3><p>Questions go from your Mac straight to Claude, on your API key or your subscription. API use is billed to you by Anthropic.</p></div>
+      <div class="note"><h3>You bring your own AI account</h3><p>Questions go from your Mac straight to Claude or ChatGPT, on your own API key or Claude subscription. API use is billed to you by Anthropic or OpenAI. A ChatGPT Plus subscription does not include API access.</p></div>
       <div class="note"><h3>The app is not notarized</h3><p>It is built from the public source and signed without an Apple developer account, so macOS makes you click "Open Anyway" on first launch.</p></div>
       <div class="note"><h3>Answers wait for a quiet moment</h3><p>Nothing is delivered while you are in combat or typing in chat. The answer arrives as soon as you are free.</p></div>
       <div class="note"><h3>Nothing is logged</h3><p>The app keeps no logs. The addon keeps the last 60 chat lines per character, so the tab is not empty after a reload.</p></div>
@@ -255,7 +255,7 @@
 
 <footer>
   <div class="wrap">
-    <p>Ask AI is a fan-made project. It is not affiliated with or endorsed by Blizzard Entertainment or Anthropic. World of Warcraft is a trademark of Blizzard Entertainment, Inc. Claude is a trademark of Anthropic, PBC.</p>
+    <p>Ask AI is a fan-made project. It is not affiliated with or endorsed by Blizzard Entertainment, Anthropic or OpenAI. World of Warcraft is a trademark of Blizzard Entertainment, Inc. Claude is a trademark of Anthropic, PBC. ChatGPT is a trademark of OpenAI.</p>
     <p><a href="https://github.com/andriitrebukhin/AskAI">Source on GitHub</a> · <a href="https://github.com/andriitrebukhin/AskAI/releases">Releases</a> · <a href="https://github.com/andriitrebukhin/AskAI/issues">Report a problem</a></p>
   </div>
 </footer>

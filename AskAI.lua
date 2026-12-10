@@ -9,7 +9,7 @@ local Codec, Beacon, Context = ns.Codec, ns.Beacon, ns.Context
 
 local TAB_NAME = "Ask AI"
 local HOTKEY = "ALT-CTRL-SHIFT-F9" -- must match the companion (key code 101 + ctrl/option/shift)
-local AI_NAME = "Claude"
+local AI_NAME = "AI"
 local HISTORY_LIMIT = 60
 local REPLY_HINT_AFTER = 75
 local RECEIVE_WINDOW = 5

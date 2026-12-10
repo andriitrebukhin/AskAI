@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ask AI companion: connects the Ask AI World of Warcraft addon to Claude.
+"""Ask AI companion: connects the Ask AI World of Warcraft addon to Claude or ChatGPT.
 
 Game -> companion: the addon draws the question as a black/white grid and takes a
 screenshot. This script watches the Screenshots folder, decodes the grid and
@@ -12,6 +12,7 @@ Cmd+V and restores your clipboard.
 
 Claude is reached through the Anthropic API when credentials are set up (see
 README.md), otherwise through the Claude Code CLI (`claude`) and its login.
+ChatGPT ("provider": "openai") is reached through the OpenAI API with an API key.
 """
 
 import base64
@@ -26,6 +27,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,12 +42,15 @@ IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".tga", ".bmp")
 RECENT_MESSAGE_WINDOW = 120  # seconds before start-up within which screenshots are still read
 
 DEFAULT_CONFIG = {
+    "provider": "claude",       # claude | openai (ChatGPT)
     "backend": "auto",          # auto | api | cli
     "model": "claude-opus-5-5",
     "effort": "medium",         # low | medium | high
     "answer_length": "normal",  # short | normal | detailed
     "instructions": "",         # your own preferences for the answers, in plain words
     "api_key": "",              # optional; ANTHROPIC_API_KEY or `ant auth login` also work
+    "openai_api_key": "",       # for ChatGPT; OPENAI_API_KEY also works
+    "openai_model": "gpt-6.2-astra",
     "screenshots_dir": "",      # default: <game folder>/Screenshots
     "max_turns": 20,            # start a fresh conversation after this many questions
 }
@@ -73,7 +79,7 @@ How to answer:
 
 
 def system_prompt(config):
-    """The instructions sent to Claude, built from the settings."""
+    """The instructions sent to the AI, built from the settings."""
     rule = ANSWER_LENGTHS.get(config.get("answer_length"), ANSWER_LENGTHS["normal"])
     prompt = BASE_PROMPT.replace("{LENGTH}", rule)
     extra = str(config.get("instructions") or "").strip()
@@ -345,7 +351,7 @@ class Delivery:
 
 
 # ---------------------------------------------------------------------------
-# Talking to Claude
+# Talking to the AI
 # ---------------------------------------------------------------------------
 
 class Conversation:
@@ -355,6 +361,7 @@ class Conversation:
     def reset(self):
         self.api_messages = []   # Anthropic API history, assistant content kept as returned
         self.cli_turns = []      # (speaker, text) pairs for the CLI backend
+        self.openai_input = []   # plain user and assistant messages for the OpenAI API
         self.context = None
         self.turns = 0
 
@@ -437,7 +444,66 @@ class CliBackend:
         return answer
 
 
+class OpenAIBackend:
+    """ChatGPT through the OpenAI Responses API. Nothing is stored at OpenAI
+    (`store: false`); the conversation is resent as plain messages each time."""
+    name = "OpenAI API"
+
+    def __init__(self, config):
+        self.key = config.get("openai_api_key") or os.environ.get("OPENAI_API_KEY")
+        if not self.key:
+            sys.exit('ChatGPT needs an OpenAI API key: set "openai_api_key" in config.json or OPENAI_API_KEY.')
+        self.model = config["openai_model"]
+        self.effort = config["effort"]
+        self.system = system_prompt(config)
+
+    def ask(self, conversation, text):
+        conversation.openai_input.append({"role": "user", "content": text})
+        body = {
+            "model": self.model,
+            "instructions": self.system,
+            "input": conversation.openai_input,
+            "reasoning": {"effort": self.effort},
+            "max_output_tokens": 16000,
+            "store": False,
+        }
+        request = urllib.request.Request(
+            "https://api.openai.com/v1/responses", data=json.dumps(body).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"})
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                data = json.load(response)
+        except urllib.error.HTTPError as e:
+            conversation.openai_input.pop()
+            try:
+                detail = json.load(e).get("error", {}).get("message") or "no details"
+            except Exception:
+                detail = "no details"
+            if e.code == 401:
+                raise RuntimeError("OpenAI rejected the API key. Check openai_api_key in config.json.")
+            if e.code == 429:
+                raise RuntimeError(f"ChatGPT is rate limited or out of credit: {detail}")
+            raise RuntimeError(f"OpenAI API error {e.code}: {detail}")
+        except (urllib.error.URLError, TimeoutError, OSError):
+            conversation.openai_input.pop()
+            raise RuntimeError("Could not reach ChatGPT. Check the internet connection.")
+        parts = [part for item in data.get("output") or [] if item.get("type") == "message"
+                 for part in item.get("content") or []]
+        answer = "".join(p.get("text", "") for p in parts if p.get("type") == "output_text").strip()
+        if not answer:
+            conversation.openai_input.pop()
+            if any(p.get("type") == "refusal" for p in parts):
+                raise RuntimeError("ChatGPT declined to answer that one.")
+            reason = (data.get("incomplete_details") or {}).get("reason")
+            raise RuntimeError(f"ChatGPT stopped before answering ({reason})." if reason
+                               else "ChatGPT sent an empty reply.")
+        conversation.openai_input.append({"role": "assistant", "content": answer})
+        return answer
+
+
 def make_backend(config):
+    if config.get("provider") == "openai":
+        return OpenAIBackend(config)
     choice = config["backend"]
     have_sdk = True
     try:
@@ -496,11 +562,12 @@ class Brain:
         text = question
         if character and character != conversation.context:
             text = f"<character>\n{character}\n</character>\n\n{question}"
-            conversation.context = character
-        conversation.turns += 1
         log(f"{who} asks: {question.splitlines()[0][:120]}")
         started = time.time()
         answer = self.backend.ask(conversation, text)
+        if character:
+            conversation.context = character   # only once it has really been sent
+        conversation.turns += 1
         log(f"Answered in {time.time() - started:.1f}s.")
         return answer
 
@@ -567,7 +634,7 @@ def main():
     brain = Brain(backend, delivery, int(config["max_turns"]))
     watcher = ScreenshotWatcher(folder)
 
-    log(f"Ask AI companion running - {backend.name}, model {config['model']}.")
+    log(f"Ask AI companion running - {backend.name}, model {backend.model}.")
     log(f"Watching {folder}")
     log("Keep this window open while you play. In game, try /ai test. Ctrl+C to quit.")
 
