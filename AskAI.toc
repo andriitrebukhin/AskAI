@@ -2,7 +2,7 @@
 ## Title: Ask AI
 ## Notes: Adds an "Ask AI" chat tab. Ask Claude or ChatGPT about linked items and quests with your character as context. Needs the companion app running.
 ## Author: Andrii
-## Version: 1.2.0
+## Version: 1.3.0
 ## SavedVariablesPerCharacter: AskAIDB
 ## IconTexture: Interface\AddOns\AskAI\icon.tga
 

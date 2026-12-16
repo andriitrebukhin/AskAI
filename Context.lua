@@ -346,8 +346,114 @@ local function Basics()
     if armor then stats[#stats + 1] = "Armor " .. armor end
     if #stats > 0 then lines[#lines + 1] = "Stats: " .. concat(stats, ", ") end
 
+    local xp, xpMax = Try(UnitXP, "player"), Try(UnitXPMax, "player")
+    if xp and xpMax and xpMax > 0 then
+        local rested = Try(GetXPExhaustion) or 0
+        lines[#lines + 1] = ("Experience: %d%% of this level (%d of %d), rested XP left: %d%% of a level"):format(
+            math.floor(xp / xpMax * 100), xp, xpMax, math.floor(rested / xpMax * 100))
+    end
+    local home = Try(GetBindLocation)
+    if home and home ~= "" then lines[#lines + 1] = "Hearthstone set to: " .. home end
+
     local money = Try(GetMoney)
     if money then lines[#lines + 1] = ("Money: %dg %ds"):format(math.floor(money / 10000), math.floor(money / 100) % 100) end
+    return concat(lines, "\n")
+end
+
+-- Attack, spell and defence numbers, as on the character sheet.
+local function Combat()
+    local parts = {}
+    local function Add(label, value, format)
+        if type(value) == "number" and value > 0 then
+            parts[#parts + 1] = label .. " " .. (format or "%.0f"):format(value)
+        end
+    end
+    local function Power(fn)
+        local base, plus, minus = Try(fn, "player")
+        return base and (base + (plus or 0) + (minus or 0))
+    end
+    local function Weapon(label, low, high, speed)
+        if low and high and speed and high > 0 and speed > 0 then
+            parts[#parts + 1] = ("%s damage %.0f-%.0f, speed %.2f (%.1f dps)"):format(label, low, high, speed, (low + high) / 2 / speed)
+        end
+    end
+
+    Add("Attack power", Power(UnitAttackPower))
+    Add("Melee crit", Try(GetCritChance), "%.1f%%")
+    Add("Melee hit bonus", Try(GetHitModifier), "%.1f%%")
+    local mainSpeed, offSpeed = Try(UnitAttackSpeed, "player")
+    local mainLow, mainHigh, offLow, offHigh = Try(UnitDamage, "player")
+    Weapon("Main hand", mainLow, mainHigh, mainSpeed)
+    if offSpeed then Weapon("Off hand", offLow, offHigh, offSpeed) end
+
+    local rangedSpeed, rangedLow, rangedHigh = Try(UnitRangedDamage, "player")
+    if Try(IsRangedWeapon) ~= false and rangedHigh and rangedHigh > 0 then
+        Add("Ranged attack power", Power(UnitRangedAttackPower))
+        Add("Ranged crit", Try(GetRangedCritChance), "%.1f%%")
+        Weapon("Ranged", rangedLow, rangedHigh, rangedSpeed)
+    end
+
+    -- Spell damage can differ by school (2 holy ... 7 arcane).
+    local schools, low, high = { "Holy", "Fire", "Nature", "Frost", "Shadow", "Arcane" }, nil, nil
+    local bySchool = {}
+    for i, school in ipairs(schools) do
+        local bonus = Try(GetSpellBonusDamage, i + 1)
+        if bonus then
+            low, high = math.min(low or bonus, bonus), math.max(high or bonus, bonus)
+            bySchool[#bySchool + 1] = school .. " " .. bonus
+        end
+    end
+    if high and high > 0 then
+        parts[#parts + 1] = low == high and ("Spell damage " .. high) or ("Spell damage: " .. concat(bySchool, ", "))
+    end
+    Add("Healing bonus", Try(GetSpellBonusHealing))
+    local mana = Try(UnitPowerMax, "player", 0)
+    if mana and mana > 0 then
+        Add("Spell crit", Try(GetSpellCritChance), "%.1f%%")
+        Add("Spell hit bonus", Try(GetSpellHitModifier), "%.1f%%")
+        local regen = Try(GetManaRegen)
+        Add("Mana per 5 sec when not casting", regen and regen * 5)
+    end
+
+    Add("Dodge", Try(GetDodgeChance), "%.1f%%")
+    Add("Parry", Try(GetParryChance), "%.1f%%")
+    Add("Block", Try(GetBlockChance), "%.1f%%")
+    if #parts == 0 then return nil end
+    return "Combat stats (with current form and buffs): " .. concat(parts, "; ")
+end
+
+-- Skill lines, looked up by ID too because collapsed headers hide them from the list.
+local SKILL_WEAPON, SKILL_SECONDARY, SKILL_PROFESSION = 6, 9, 11 -- skill line categories
+local WEAPON_SKILLS = { 43, 44, 45, 46, 54, 55, 95, 136, 160, 162, 172, 173, 176, 226, 228, 229, 3014 }
+local PROFESSION_SKILLS = { 129, 164, 165, 171, 182, 185, 186, 197, 202, 333, 356, 393, 762 }
+
+local function Skills()
+    if not C_SkillInfo then return nil end
+    local seen, weapons, professions = {}, {}, {}
+    local function Add(info, list)
+        if type(info) ~= "table" or info.isHeader or seen[info.skillID] then return end
+        local rank, maxRank = Usable(info.rank), Usable(info.maxRank)
+        if not rank or not maxRank or rank < 1 or maxRank <= 1 then return end
+        seen[info.skillID] = true
+        local bonus = Usable(info.modifier) or 0
+        list[#list + 1] = info.name .. " " .. rank .. "/" .. maxRank .. (bonus ~= 0 and (" (%+d)"):format(bonus) or "")
+    end
+    for _, id in ipairs(WEAPON_SKILLS) do Add(Try(C_SkillInfo.GetSkillLineInfoByID, id), weapons) end
+    for _, id in ipairs(PROFESSION_SKILLS) do Add(Try(C_SkillInfo.GetSkillLineInfoByID, id), professions) end
+    for index = 1, (Try(C_SkillInfo.GetNumSkillLines) or 0) do
+        local info = Try(C_SkillInfo.GetSkillLineInfo, index)
+        local category = info and info.skillLineCategoryID
+        if category == SKILL_WEAPON then
+            Add(info, weapons)
+        elseif category == SKILL_SECONDARY or category == SKILL_PROFESSION then
+            Add(info, professions)
+        end
+    end
+
+    local lines = {}
+    if #professions > 0 then lines[#lines + 1] = "Professions and secondary skills: " .. concat(professions, ", ") end
+    if #weapons > 0 then lines[#lines + 1] = "Weapon skills: " .. concat(weapons, ", ") end
+    if #lines == 0 then return nil end
     return concat(lines, "\n")
 end
 
@@ -365,7 +471,90 @@ local function Gear()
     return "Equipped gear: " .. concat(items, "; ")
 end
 
+local function TalentName(configID, nodeInfo)
+    local entryID = (nodeInfo.activeEntry and nodeInfo.activeEntry.entryID) or (nodeInfo.entryIDs and nodeInfo.entryIDs[1])
+    local entry = entryID and Try(C_Traits.GetEntryInfo, configID, entryID)
+    local definition = entry and entry.definitionID and Try(C_Traits.GetDefinitionInfo, entry.definitionID)
+    if not definition then return nil end
+    local name = Usable(definition.overrideName)
+    if name and name ~= "" then return name end
+    local spellID = definition.spellID or definition.overriddenSpellID
+    return spellID and Try((C_Spell and C_Spell.GetSpellName) or GetSpellInfo, spellID)
+end
+
+-- The Forever client keeps its three talent trees as groups of nodes inside one
+-- "trait" tree. Returns nil when there is no such tree.
+local function TraitTalents()
+    if not C_Traits or not C_Traits.GetGroupDisplayInfoByTreeID then return nil end
+    local info = C_SpecializationInfo or {}
+    local specGroup = Try(info.GetActiveSpecGroup)
+    local configID = (specGroup and Try(info.GetCombatConfigIDForSpecGroup, specGroup))
+        or (C_ClassTalents and Try(C_ClassTalents.GetActiveConfigID))
+    local config = configID and Try(C_Traits.GetConfigInfo, configID)
+    local treeID = config and config.treeIDs and config.treeIDs[1]
+    local displays = treeID and Try(C_Traits.GetGroupDisplayInfoByTreeID, treeID)
+    if not displays or #displays == 0 then return nil end
+    table.sort(displays, function(x, y) return x.orderIndex < y.orderIndex end)
+
+    local groups = {}
+    for _, display in ipairs(displays) do
+        groups[display.groupID] = { name = display.displayName, spent = 0, talents = {} }
+    end
+    local learnable = {}
+    for _, nodeID in ipairs(Try(C_Traits.GetTreeNodes, treeID) or {}) do
+        local node = Try(C_Traits.GetNodeInfo, configID, nodeID)
+        local group
+        for _, groupID in ipairs(node and node.groupIDs or {}) do
+            group = group or groups[groupID]
+        end
+        local name = group and Usable(node.isVisible) and TalentName(configID, node)
+        if name then
+            local rank = Usable(node.ranksPurchased) or 0
+            group.spent = group.spent + rank
+            group.talents[#group.talents + 1] = { name = name, y = node.posY, x = node.posX, rank = rank, max = node.maxRanks }
+            if Usable(node.canPurchaseRank) then learnable[#learnable + 1] = name end
+        end
+    end
+
+    local lines, summary, trees = {}, {}, {}
+    local best, bestPoints, found = nil, 0, false
+    for _, display in ipairs(displays) do
+        local group = groups[display.groupID]
+        summary[#summary + 1] = group.name .. " " .. group.spent
+        if group.spent > bestPoints then best, bestPoints = group.name, group.spent end
+        table.sort(group.talents, function(a, b)
+            if a.y ~= b.y then return a.y < b.y end
+            return a.x < b.x
+        end)
+        local parts, row, lastY = {}, 0, nil
+        for _, talent in ipairs(group.talents) do
+            local prefix = ""
+            if talent.y ~= lastY then
+                row, lastY = row + 1, talent.y
+                prefix = "row " .. row .. ": "
+            end
+            parts[#parts + 1] = prefix .. talent.name .. " " .. talent.rank .. "/" .. talent.max
+        end
+        if #parts > 0 then
+            found = true
+            trees[#trees + 1] = group.name .. " tree (" .. group.spent .. " points) - " .. concat(parts, ", ")
+        end
+    end
+    if not found then return nil end
+
+    lines[1] = "Talent points spent: " .. concat(summary, " / ") .. (best and (" (main tree: " .. best .. ")") or "")
+    local currencies = Try(C_Traits.GetTreeCurrencyInfo, configID, treeID, false)
+    local unspent = currencies and currencies[1] and Usable(currencies[1].quantity)
+    if unspent then lines[#lines + 1] = "Unspent talent points: " .. unspent end
+    if #learnable > 0 then lines[#lines + 1] = "Talents that can take a point right now: " .. concat(learnable, ", ") end
+    for _, tree in ipairs(trees) do lines[#lines + 1] = tree end
+    return concat(lines, "\n")
+end
+
 local function Talents()
+    local ok, traits = pcall(TraitTalents)
+    if ok and traits then return traits end
+
     local lines = {}
 
     -- Specialization-based clients.
@@ -446,7 +635,7 @@ end
 -- Character description, most important sections first, at most maxBytes long.
 function Context.Character(maxBytes)
     local out, used = {}, 0
-    for _, section in ipairs({ Basics, Gear, Talents, QuestLog }) do
+    for _, section in ipairs({ Basics, Combat, Gear, Talents, Skills, QuestLog }) do
         local ok, text = pcall(section)
         if ok and type(text) == "string" and text ~= "" and used + #text + 1 <= maxBytes then
             out[#out + 1] = text

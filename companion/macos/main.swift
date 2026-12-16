@@ -916,6 +916,227 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+// MARK: - Updates
+
+/// Where new versions are announced. The hidden "updateFeedURL" setting points
+/// somewhere else for testing (any URL that serves the same JSON, file:// too).
+let releasesFeed = "https://api.github.com/repos/andriitrebukhin/AskAI/releases/latest"
+
+struct Release {
+    let version: String
+    let appZip: URL
+    let addonZip: URL?
+}
+
+/// "v1.10.2" -> [1, 10, 2]
+func versionNumbers(_ text: String) -> [Int] {
+    text.trimmingCharacters(in: CharacterSet(charactersIn: "vV ")).split(separator: ".")
+        .map { Int($0.prefix { $0.isNumber }) ?? 0 }
+}
+
+func isVersion(_ a: String, newerThan b: String) -> Bool {
+    let x = versionNumbers(a), y = versionNumbers(b)
+    for i in 0..<max(x.count, y.count) {
+        let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+        if p != q { return p > q }
+    }
+    return false
+}
+
+/// Finds new releases on GitHub and installs them when the player says so. An
+/// update is only installed if it is signed with the same certificate as this
+/// app, which also keeps the Accessibility permission valid.
+final class Updater {
+    private(set) var available: Release?
+    private(set) var installing = false
+    private var lastCheck = Date.distantPast
+    private var mentioned: String?          // version already announced in game
+
+    var currentVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0" }
+
+    private var feed: URL {
+        UserDefaults.standard.string(forKey: "updateFeedURL").flatMap(URL.init(string:)) ?? URL(string: releasesFeed)!
+    }
+
+    /// Checks at most every six hours.
+    func checkIfDue() {
+        guard Date().timeIntervalSince(lastCheck) > 6 * 3600 else { return }
+        check { _ in }
+    }
+
+    /// Calls back on the main thread with nil, or a message saying why the check failed.
+    func check(completion: @escaping (String?) -> Void) {
+        lastCheck = Date()
+        var request = URLRequest(url: feed)
+        request.timeoutInterval = 30
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("AskAI-Companion", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: request) { data, _, error in
+            var problem: String?
+            var found: Release?
+            if error != nil {
+                problem = "Could not reach GitHub."
+            } else if let json = data.flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any],
+                      let tag = json["tag_name"] as? String {
+                let version = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+                let assets = (json["assets"] as? [[String: Any]]) ?? []
+                func asset(_ name: String) -> URL? {
+                    (assets.first { $0["name"] as? String == name }?["browser_download_url"] as? String).flatMap(URL.init(string:))
+                }
+                if let app = asset("AskAI-Companion-macOS-\(version).zip") {
+                    found = Release(version: version, appZip: app, addonZip: asset("AskAI-\(version).zip"))
+                } else {
+                    problem = "The latest release has no app download."
+                }
+            } else {
+                problem = "GitHub sent an unreadable answer."
+            }
+            DispatchQueue.main.async {
+                if let found, isVersion(found.version, newerThan: self.currentVersion) {
+                    self.available = found
+                } else if problem == nil {
+                    self.available = nil
+                }
+                completion(problem)
+            }
+        }.resume()
+    }
+
+    /// A line for the game the first time an update is found, otherwise nil.
+    func announcement() -> String? {
+        guard let available, mentioned != available.version else { return nil }
+        mentioned = available.version
+        return "(Ask AI \(available.version) is available: click the Ask AI icon in the menu bar > Install Update.)"
+    }
+
+    /// The addon folder this app updates, if it is a plain install (not a git checkout).
+    static func addonFolder() -> URL? {
+        let game = URL(fileURLWithPath: Settings.screenshotsDir).deletingLastPathComponent()
+        let folder = game.appendingPathComponent("Interface/AddOns/AskAI")
+        let files = FileManager.default
+        guard files.fileExists(atPath: folder.appendingPathComponent("AskAI.toc").path),
+              !files.fileExists(atPath: folder.appendingPathComponent(".git").path) else { return nil }
+        return folder
+    }
+
+    /// Downloads, checks and installs `release`, then restarts the app. Calls back
+    /// on the main thread only if something went wrong.
+    func install(_ release: Release, appBundle: URL = Bundle.main.bundleURL, relaunch: Bool = true,
+                 failed: @escaping (String) -> Void) {
+        guard !installing else { return }
+        installing = true
+        DispatchQueue.global().async {
+            let problem = Updater.installNow(release, appBundle: appBundle)
+            DispatchQueue.main.async {
+                self.installing = false
+                if let problem { failed(problem); return }
+                if relaunch { Updater.relaunch(appBundle) }
+            }
+        }
+    }
+
+    static func installNow(_ release: Release, appBundle: URL) -> String? {
+        let files = FileManager.default
+        let work = files.temporaryDirectory.appendingPathComponent("askai-update-\(UUID().uuidString)")
+        defer { try? files.removeItem(at: work) }
+        do { try files.createDirectory(at: work, withIntermediateDirectories: true) } catch { return "Could not make a work folder." }
+
+        // 1. Download and unpack everything before changing anything.
+        guard let newApp = fetch(release.appZip, into: work.appendingPathComponent("app"))?
+                .appendingPathComponent("Ask AI.app"),
+              files.fileExists(atPath: newApp.path) else { return "Could not download the new app." }
+        var newAddon: URL?
+        let addonFolder = addonFolder()
+        if let zip = release.addonZip, addonFolder != nil {
+            guard let addon = fetch(zip, into: work.appendingPathComponent("addon"))?.appendingPathComponent("AskAI"),
+                  files.fileExists(atPath: addon.appendingPathComponent("AskAI.toc").path) else {
+                return "Could not download the new addon."
+            }
+            newAddon = addon
+        }
+
+        // 2. The new app must be signed like this one, and be the version announced.
+        if let problem = checkSignature(of: newApp, matches: appBundle) { return problem }
+        let newInfo = NSDictionary(contentsOf: newApp.appendingPathComponent("Contents/Info.plist"))
+        guard newInfo?["CFBundleIdentifier"] as? String == "com.askai.companion",
+              newInfo?["CFBundleShortVersionString"] as? String == release.version else {
+            return "The download is not Ask AI \(release.version)."
+        }
+
+        // 3. Swap them in.
+        do { _ = try files.replaceItemAt(appBundle, withItemAt: newApp) } catch {
+            return "Could not replace the app: \(error.localizedDescription)"
+        }
+        if let newAddon, let addonFolder {
+            do { _ = try files.replaceItemAt(addonFolder, withItemAt: newAddon) } catch {
+                return "The app was updated, but not the addon: \(error.localizedDescription)"
+            }
+        }
+        return nil
+    }
+
+    /// Downloads a zip and unpacks it into `folder`.
+    private static func fetch(_ url: URL, into folder: URL) -> URL? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 120
+        request.setValue("AskAI-Companion", forHTTPHeaderField: "User-Agent")
+        var data: Data?
+        let done = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: request) { body, response, _ in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 200   // file:// has no status
+            data = status == 200 ? body : nil
+            done.signal()
+        }.resume()
+        done.wait()
+        guard let data, !data.isEmpty else { return nil }
+        let zip = folder.appendingPathExtension("zip")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try data.write(to: zip)
+        } catch { return nil }
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-x", "-k", zip.path, folder.path]
+        guard (try? ditto.run()) != nil else { return nil }
+        ditto.waitUntilExit()
+        return ditto.terminationStatus == 0 ? folder : nil
+    }
+
+    /// nil if `candidate` is validly signed and meets the designated requirement of `current`.
+    static func checkSignature(of candidate: URL, matches current: URL) -> String? {
+        var currentCode: SecStaticCode?
+        var requirement: SecRequirement?
+        guard SecStaticCodeCreateWithPath(current as CFURL, [], &currentCode) == errSecSuccess, let currentCode,
+              SecCodeCopyDesignatedRequirement(currentCode, [], &requirement) == errSecSuccess, let requirement else {
+            return "Could not read this app's signature."
+        }
+        var text: CFString?
+        SecRequirementCopyString(requirement, [], &text)
+        if !((text as String?) ?? "").contains("certificate") {
+            return "This copy of Ask AI cannot update itself. Download the new version from the website."
+        }
+        var newCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(candidate as CFURL, [], &newCode) == errSecSuccess, let newCode else {
+            return "Could not read the download's signature."
+        }
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode)
+        guard SecStaticCodeCheckValidity(newCode, flags, requirement) == errSecSuccess else {
+            return "The download is not signed by Ask AI, so it was not installed."
+        }
+        return nil
+    }
+
+    /// Starts the app again once this process has quit.
+    static func relaunch(_ app: URL) {
+        let script = "while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$0\""
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = ["-c", script, app.path]
+        try? shell.run()
+        NSApp.terminate(nil)
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -924,6 +1145,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let connectionLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let permissionItem = NSMenuItem(title: "Allow Key Presses (Accessibility)...", action: #selector(openAccessibility), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
+    private let updateItem = NSMenuItem(title: "", action: #selector(installUpdate), keyEquivalent: "")
+    private let checkItem = NSMenuItem(title: "Check for Updates...", action: #selector(checkForUpdates), keyEquivalent: "")
+    private let updater = Updater()
 
     private let settings = SettingsWindowController()
     private let watcher = ScreenshotWatcher()
@@ -942,6 +1166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         buildMainMenu()
+        NSLog("Ask AI %@ started; Accessibility permission: %@", updater.currentVersion, Keyboard.trusted ? "yes" : "no")
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let image = NSImage(systemSymbolName: "bubble.left.and.bubble.right", accessibilityDescription: "Ask AI") {
             image.isTemplate = true
@@ -954,14 +1179,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         permissionItem.target = self
         loginItem.target = self
+        updateItem.target = self
+        checkItem.target = self
         let settingsItem = NSMenuItem(title: "Settings...", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(statusLine)
         menu.addItem(connectionLine)
         menu.addItem(permissionItem)
+        menu.addItem(updateItem)
         menu.addItem(.separator())
         menu.addItem(settingsItem)
         menu.addItem(loginItem)
+        menu.addItem(checkItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Ask AI", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
@@ -992,6 +1221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func tick() {
+        if !updater.installing { updater.checkIfDue() }
         let now = Date()
         if now.timeIntervalSince(lastRunningCheck) > 2 {
             lastRunningCheck = now
@@ -1007,7 +1237,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let self else { return }
                     self.thinking -= 1
                     switch result {
-                    case .success(let answer): self.delivery.push(encodeReply(id: message.id, status: "ok", body: answer))
+                    case .success(let answer):
+                        let note = self.updater.announcement().map { "\n\n" + $0 } ?? ""
+                        self.delivery.push(encodeReply(id: message.id, status: "ok", body: answer + note))
                     case .failure(let error): self.delivery.push(encodeReply(id: message.id, status: "error", body: error.message))
                     }
                 }
@@ -1016,7 +1248,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case kindPing:
                 let via = Backend.current().map { "\($0.aiName) is connected through the \($0.name)." }
                     ?? "\(Backend.chosenAIName) is not set up yet - open Settings from the menu-bar icon."
-                delivery.push(encodeReply(id: message.id, status: "ok", body: "The bridge works. " + via))
+                var body = "The bridge works (app \(updater.currentVersion)). " + via
+                if let note = updater.announcement() { body += "\n" + note }
+                delivery.push(encodeReply(id: message.id, status: "ok", body: body))
             default:
                 break
             }
@@ -1038,11 +1272,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         connectionLine.title = Backend.current().map { "\($0.aiName): \($0.name)" } ?? "\(Backend.chosenAIName): not set up"
         permissionItem.isHidden = Keyboard.trusted
+        updateItem.isHidden = updater.available == nil
+        updateItem.title = updater.installing ? "Installing update..."
+            : "Install Update \(updater.available?.version ?? "")..."
+        updateItem.isEnabled = !updater.installing
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
     @objc private func openSettings() {
         settings.show()
+    }
+
+    private func tell(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    @objc private func checkForUpdates() {
+        updater.check { [weak self] problem in
+            guard let self else { return }
+            if let problem {
+                self.tell("Could not check for updates", problem)
+            } else if let release = self.updater.available {
+                self.confirmInstall(release)
+            } else {
+                self.tell("Ask AI is up to date", "You have the latest version, \(self.updater.currentVersion).")
+            }
+        }
+    }
+
+    @objc private func installUpdate() {
+        if let release = updater.available { confirmInstall(release) }
+    }
+
+    private func confirmInstall(_ release: Release) {
+        let alert = NSAlert()
+        alert.messageText = "Install Ask AI \(release.version)?"
+        var text = "You have \(updater.currentVersion). Ask AI restarts after the update."
+        text += Updater.addonFolder() == nil
+            ? " Update the addon yourself from the website."
+            : " The addon is updated too: type /reload in the game afterwards."
+        alert.informativeText = text
+        alert.addButton(withTitle: "Install")
+        alert.addButton(withTitle: "What's New")
+        alert.addButton(withTitle: "Later")
+        NSApp.activate(ignoringOtherApps: true)
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            updater.install(release) { [weak self] problem in self?.tell("Update failed", problem) }
+        case .alertSecondButtonReturn:
+            if let url = URL(string: "https://github.com/andriitrebukhin/AskAI/releases/tag/v\(release.version)") {
+                NSWorkspace.shared.open(url)
+            }
+        default:
+            break
+        }
     }
 
     @objc private func openAccessibility() {

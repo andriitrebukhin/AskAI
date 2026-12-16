@@ -10,7 +10,8 @@ Shift+Clicked items and quests as context:
 Website: https://andrii.is-a.dev/AskAI/
 
 Every question automatically carries your level, race, class, talents, gear,
-stats, zone and quest log. Linked items include their full tooltip, plus the
+stats, combat numbers, professions, weapon skills, XP, hearthstone location, zone
+and quest log. Linked items include their full tooltip, plus the
 tooltip of the item you currently wear in that slot.
 
 ## How it works
@@ -85,12 +86,20 @@ In game, type `/ai test`. "The bridge works" should appear in the Ask AI tab
 within a few seconds. If nothing comes back, check that the app is running, has
 the Accessibility permission, and points at the right Screenshots folder.
 
-The app keeps no logs and writes nothing to disk except its settings.
+The app keeps no record of your questions or answers; it saves only its settings.
 
 ### Updating
 
-Replace the `AskAI` folder and the app with the new versions. After replacing
-the app, turn its Accessibility permission off and on again.
+From version 1.3.0 the app updates itself. It checks GitHub for a new release every
+few hours, shows **Install Update** in its menu and mentions the new version once in
+game. Nothing is installed until you click Install. The update replaces the app and
+the `AskAI` addon folder (type `/reload` in game afterwards), and is only accepted if
+it is signed with the same certificate as the app you have. **Check for Updates...**
+in the menu looks right away.
+
+To update from 1.2.0 or older, replace the `AskAI` folder and the app by hand once,
+then turn the app's Accessibility permission off and on again. If macOS asks whether
+Ask AI may use its saved key, click **Always Allow**.
 
 ## Using it
 
@@ -120,11 +129,13 @@ If the grid is not read reliably, raise the cell size in game with
 
 - Clone the repository straight into `Interface/AddOns` (the folder must be `AskAI`).
 - `companion/macos/` holds the app's source. `./build.sh` builds
-  `companion/Ask AI.app` for your Mac (needs the Xcode command line tools). The
-  build is ad-hoc signed, so the Accessibility permission must be granted again
+  `companion/Ask AI.app` for your Mac (needs the Xcode command line tools). It is
+  signed with the "Ask AI Code Signing" certificate if your login keychain has it,
+  otherwise ad hoc, in which case the Accessibility permission must be granted again
   after each rebuild.
 - `./package.sh` builds the two release zips into `dist/`, using the version in
-  `AskAI.toc`.
+  `AskAI.toc`. It needs the certificate, because installed apps only accept updates
+  signed with it.
 - `swift make_icon.swift` (in `companion/macos/`) redraws the icon: `AppIcon.icns`
   for the Mac app and `icon.tga` for the in-game addon list.
 - `companion/askai_companion.py` is the same bridge as a Terminal script

@@ -2,6 +2,8 @@
 # Builds "Ask AI.app". Needs the Xcode command line tools (swiftc).
 #   ./build.sh                  -> ../Ask AI.app, for this Mac only
 #   ./build.sh <path> universal -> app at <path> for both Apple silicon and Intel
+# Signs with the "Ask AI Code Signing" certificate from the login keychain if it is
+# there (or the identity in $ASKAI_SIGN_IDENTITY), otherwise ad hoc.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -23,7 +25,15 @@ else
     swiftc -O -swift-version 5 -target "$(uname -m)-apple-macosx13.0" -o "$BIN" main.swift
 fi
 
-# Ad-hoc signature: macOS ties the Accessibility permission to this exact build,
-# so the permission has to be granted again after every rebuild.
-codesign --force --sign - "$APP"
-echo "Built $APP"
+# With the certificate, macOS keeps the Accessibility permission across builds and
+# the app's updater accepts the build. An ad-hoc signature ties the permission to
+# this exact build, so it has to be granted again after every rebuild.
+IDENTITY="${ASKAI_SIGN_IDENTITY:-$(security find-identity -p codesigning 2>/dev/null \
+    | awk '/"Ask AI Code Signing"/ { print $2; exit }')}"
+if [[ -n "$IDENTITY" ]]; then
+    codesign --force --sign "$IDENTITY" "$APP"
+    echo "Built $APP (signed with the Ask AI certificate)"
+else
+    codesign --force --sign - "$APP"
+    echo "Built $APP (ad hoc: no Ask AI certificate found)"
+fi
